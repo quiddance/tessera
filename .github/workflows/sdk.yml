@@ -16,13 +16,6 @@ jobs:
           ref: c3bd01f20d8f070acc997a362b6fd55b25ef0ab0
           path: custos
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          repository: quiddance/tessera-protocol
-          ref: 32fc0541f4bb2b33daa0669bbd9f2bcd9323a9f7
-          path: tessera-protocol
-          token: ${{ secrets.QD_READ_TOKEN }}
-          persist-credentials: false
       - working-directory: tessera
         run: |
           cargo fmt --all --check

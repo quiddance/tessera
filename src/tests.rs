@@ -6,7 +6,7 @@ use chacha20poly1305::{
 use pairing::{Invitation, Progress};
 const P: &str = "https://identity.example";
 fn fixture() -> serde_json::Value {
-    serde_json::from_slice(include_bytes!("../../tessera-protocol/fixtures/v1.json")).unwrap()
+    serde_json::from_slice(include_bytes!("../tests/fixtures/v1.json")).unwrap()
 }
 #[test]
 fn independent_vectors() {

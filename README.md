@@ -2,7 +2,7 @@
 
 Private headless Rust SDK. Development only. Implements the signed single-device subset of the Tessera draft. No authorized production endpoint or public distribution.
 
-Check out sibling repositories `custos` (c3bd01f2) and, for tests, `tessera-protocol` (32fc0541). Use Rust 1.96. The SDK has no browser or UI dependency. The server links only the wire crate. A read-only QD_READ_TOKEN for protocol fixtures is needed for private CI.
+Check out sibling `custos` (c3bd01f2). Use Rust 1.96. The SDK has no browser or UI dependency. The server links only the wire crate. The test vector in tests/fixtures is a byte-for-byte snapshot from tessera-protocol 32fc0541. Compare against the independently reproduced output before updating it. No cross-repository credential is required for the SDK.
 
 ~~~sh
 cargo fmt --all --check
