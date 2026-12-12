@@ -21,6 +21,8 @@ jobs:
           cargo fmt --all --check
           cargo clippy --workspace --locked --all-targets -- -D warnings
           cargo test --locked --workspace
+          cargo clippy --workspace --all-features --locked --all-targets -- -D warnings
+          cargo test --locked --workspace --all-features
           cargo test --locked --no-default-features
           TESSERA_PROVIDER=https://identity.example cargo build --locked --release
           cc -Iinclude tests/abi.c -Ltarget/release -ltessera -o target/abi
@@ -32,4 +34,5 @@ jobs:
           for target in aarch64-pc-windows-msvc x86_64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-ios aarch64-apple-ios-sim aarch64-linux-android; do
             rustup target add "$target"
             cargo check --locked --no-default-features --lib --target "$target"
+            cargo check --locked --no-default-features --features pairing-preview --lib --target "$target"
           done

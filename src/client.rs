@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "pairing-preview")]
+pub mod reservations;
 use crate::reconcile::Replay;
 use serde_json::Value;
 use std::time::{Duration, Instant};

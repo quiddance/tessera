@@ -9,6 +9,8 @@ use minicbor::{Decoder, Encoder};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 pub mod http;
+#[cfg(feature = "pairing-preview")]
+pub mod reservation;
 
 pub type Key = [u8; 32];
 pub const ZERO: Key = [0; 32];

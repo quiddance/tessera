@@ -93,6 +93,30 @@ fn intercepted_invitation_never_authorizes() {
     assert!(Invitation::parse(P, &link, 0).is_ok());
     assert!(Invitation::parse(P, &link, 120).is_err());
     assert!(Invitation::parse("https://other.example", &link, 0).is_err());
+    assert!(Invitation::parse_for(P, "other-app", &link, 0).is_err());
+    for bad in [
+        link.replace(".120", ".0120"),
+        link.replace("pair/v1", "pair/v2"),
+        format!("{link}?debug"),
+        format!("{link}#more"),
+        format!(
+            "aven://pair/v1#{}.{}.120",
+            encode(P.as_bytes()),
+            encode(&ZERO)
+        ),
+    ] {
+        assert!(Invitation::parse(P, &bad, 0).is_err())
+    }
+    let invitation = Invitation::parse(P, &link, 0).unwrap();
+    assert!(invitation.link_for(P, "https", 0).is_err());
+    assert!(invitation.link_for(P, "app://evil", 0).is_err());
+    let private = invitation.link_for(P, "product-app", 0).unwrap();
+    assert_eq!(
+        Invitation::parse_for(P, "product-app", &private, 0)
+            .unwrap()
+            .session,
+        invitation.session
+    );
     use Progress::*;
     for state in [
         Created,
@@ -106,7 +130,7 @@ fn intercepted_invitation_never_authorizes() {
         Expired,
         Failed,
     ] {
-        for target in [Authorized, Approval, Completed] {
+        for target in [Authenticating, Authorized, Approval, Completed] {
             assert!(state.advance(target).is_err())
         }
     }

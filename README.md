@@ -2,7 +2,7 @@
 
 Private headless Rust SDK. Development only. Implements the signed single-device subset of the Tessera draft. No authorized production endpoint or public distribution.
 
-Check out sibling `custos` (c3bd01f2). Use Rust 1.96. The SDK has no browser or UI dependency. The server links only the wire crate. The test vector in tests/fixtures is a byte-for-byte snapshot from tessera-protocol 6c195eb. Compare against the independently reproduced output before updating it. No cross-repository credential is required for the SDK.
+Check out sibling `custos` (c3bd01f2). Use Rust 1.96. The SDK has no browser or UI dependency. The server links only the wire crate. The test vector in tests/fixtures is a byte-for-byte snapshot from tessera-protocol 24a6119. Compare against the independently reproduced output before updating it. No cross-repository credential is required for the SDK.
 
 ~~~sh
 cargo fmt --all --check
@@ -30,6 +30,14 @@ set_permissions updates a device’s rights. close_identity requires the exact i
 Build with default features disabled to omit the bundled HTTP, SQLite, macOS Keychain and native ABI dependencies. Implement client::Transport, store::SealedRows and custos::KeyStore. Pass the storage implementations to Store::with_backend. Use app-private durable storage with atomic conditional writes and a protected per-installation key. The host must enforce provider isolation, keep credentials out of shared backups and fail closed if secure storage is unavailable. Keep protocol verification and key operations in Rust. The native UI owns selection, confirmation and cancellation.
 
 The SDK workflow checks the Rust core from macOS for Windows and Linux x64 and ARM64, iOS device and simulator ARM64 and Android ARM64. This verifies type compatibility only. OS credential integration, linking, signing, UI and runtime tests are separate release gates for each target.
+
+## Development pairing reservations
+
+Protocol 24a6119 defines an optional first step for desktop and mobile clients. Build the SDK and isolated test server with the pairing-preview feature. Normal builds and the C ABI provide no enrollment flow. Run cargo test --locked --all-features and cargo test --locked --no-default-features --features pairing-preview.
+
+After explicit action by a connected administrator, reserve_pairing returns an in-memory attempt. Call refresh to publish, then present desktop_link using a trusted application scheme or render qr_payload directly using an in-app renderer. Keep QR bytes out of files, clipboard, URLs, logs and analytics. An empty client calls join_desktop or join_mobile then submit. The initiator refreshes explicitly to inspect progress. Offline errors permit retries with the same handle. Poll progress to observe timeout and discard handles and display buffers on expiry, shutdown, failure or cancellation. Local cancellation of the applicant does not free the remote slot. The initiator can cancel or wait for expiry. A restart always requires a fresh attempt.
+
+Requested means an untrusted proposal has arrived. It is the last reachable nonterminal state until the PAKE review in tessera-protocol/extensions.md clears. No code or approval screen is available. Neither installation receives credentials or membership from a reservation. A leaked link permits denial of service by reserving the slot. No external delivery service is needed.
 
 ## Native adapter
 

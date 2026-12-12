@@ -12,6 +12,7 @@ publish = false
 crate-type = ["rlib","cdylib","staticlib"]
 
 [features]
+pairing-preview = ["tessera-wire/pairing-preview"]
 default = ["native"]
 native = ["dep:rusqlite", "dep:reqwest", "dep:tokio", "dep:security-framework"]
 
