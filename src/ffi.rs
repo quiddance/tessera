@@ -1,20 +1,108 @@
 use super::*;
+#[cfg(tessera_platform)]
+use crate::operation::Stage;
+use crate::operation::{self, Outcome};
 use std::{
     ffi::{CStr, c_char},
     ptr,
     sync::mpsc::{self, Receiver},
 };
 use tokio::sync::oneshot;
+#[cfg(tessera_platform)]
+mod kit;
+#[cfg(tessera_platform)]
+pub(crate) mod management;
+#[cfg(tessera_platform)]
+pub use management::tessera_manage_v1;
+
+#[cfg(not(tessera_platform))]
+#[unsafe(no_mangle)]
+pub extern "C" fn tessera_manage_v1(
+    _: u32,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+    _: u32,
+) -> *mut TesseraJob {
+    ptr::null_mut()
+}
+#[cfg(tessera_platform)]
+use kit::kit_file;
+
+#[cfg(all(tessera_platform, not(target_os = "macos")))]
+const APP: Option<&str> = option_env!("TESSERA_APP_ID");
+
+fn configured() -> bool {
+    #[cfg(all(tessera_platform, not(target_os = "macos")))]
+    return APP.is_some_and(store::desktop::valid_app);
+    #[cfg(any(not(tessera_platform), target_os = "macos"))]
+    cfg!(target_os = "macos")
+}
+
+#[cfg(tessera_platform)]
+fn credentials(_db: &str, _origin: &str) -> Result<impl custos::KeyStore + use<>> {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    return store::desktop::mobile_credentials(APP.ok_or(Unsupported)?, _origin)
+        .map_err(|_| Storage);
+    #[cfg(target_os = "macos")]
+    return Ok(store::MacKeychain);
+    #[cfg(target_os = "linux")]
+    return store::desktop::linux_secret_service(APP.ok_or(Unsupported)?, _origin)
+        .map_err(|_| Storage);
+    #[cfg(windows)]
+    return store::desktop::windows_dpapi(
+        APP.ok_or(Unsupported)?,
+        _origin,
+        std::path::Path::new(_db).parent().ok_or(Storage)?,
+    )
+    .map_err(|_| Storage);
+}
+
 const ORIGIN: Option<&str> = option_env!("TESSERA_PROVIDER");
 #[unsafe(no_mangle)]
 pub extern "C" fn tessera_capabilities_v1() -> u32 {
-    if cfg!(target_os = "macos") && ORIGIN.is_some_and(|p| provider(p).is_ok()) {
+    if configured() && ORIGIN.is_some_and(|p| provider(p).is_ok()) {
         3
     } else {
         0
     }
 }
+#[cfg(all(feature = "pairing-preview", tessera_platform))]
+mod pair;
+#[cfg(all(feature = "pairing-preview", tessera_platform))]
+pub use pair::*;
+#[unsafe(no_mangle)]
+pub extern "C" fn tessera_pair_available_v1() -> u32 {
+    u32::from(
+        cfg!(all(feature = "pairing-preview", tessera_platform)) && tessera_capabilities_v1() != 0,
+    )
+}
+#[cfg(not(all(feature = "pairing-preview", tessera_platform)))]
+#[unsafe(no_mangle)]
+pub extern "C" fn tessera_pair_v1(
+    _: u32,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const u8,
+    _: usize,
+) -> *mut TesseraJob {
+    ptr::null_mut()
+}
+#[cfg(not(all(feature = "pairing-preview", tessera_platform)))]
+#[unsafe(no_mangle)]
+pub extern "C" fn tessera_pair_notice_v1(_: *mut TesseraJob, _: *mut u8, _: *mut usize) -> i32 {
+    -1
+}
+#[cfg(not(all(feature = "pairing-preview", tessera_platform)))]
+#[unsafe(no_mangle)]
+pub extern "C" fn tessera_pair_reply_v1(_: *mut TesseraJob, _: u32, _: *const u8, _: usize) -> i32 {
+    -1
+}
 pub struct TesseraJob {
+    #[cfg(all(feature = "pairing-preview", tessera_platform))]
+    pairing: Option<pair::Port>,
+    progress: operation::Progress,
     result: Receiver<Result<Zeroizing<Vec<u8>>>>,
     cancel: Option<oneshot::Sender<()>>,
 }
@@ -26,8 +114,29 @@ pub unsafe extern "C" fn tessera_start_v1(
     database: *const c_char,
     kit: *const c_char,
 ) -> *mut TesseraJob {
+    // SAFETY: paths satisfy the same requirements as start.
+    unsafe { start(command, database, kit, false) }
+}
+/// # Safety
+/// Paths must be valid NUL-terminated strings until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tessera_start_v2(
+    command: u32,
+    database: *const c_char,
+    kit: *const c_char,
+) -> *mut TesseraJob {
+    // SAFETY: paths satisfy the same requirements as start.
+    unsafe { start(command, database, kit, true) }
+}
+unsafe fn start(
+    command: u32,
+    database: *const c_char,
+    kit: *const c_char,
+    v2: bool,
+) -> *mut TesseraJob {
     if tessera_capabilities_v1() == 0
-        || !(1..=6).contains(&command)
+        || command > 6
+        || (!v2 && command == 0)
         || database.is_null()
         || kit.is_null()
     {
@@ -42,6 +151,218 @@ pub unsafe extern "C" fn tessera_start_v1(
         return ptr::null_mut();
     }
     let (db, file) = (db.to_owned(), file.to_owned());
+    spawn_job(move || async move { execute(command, &db, &file, v2).await })
+}
+
+/// # Safety
+/// Both borrowed strings must be NUL-terminated UTF-8 until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tessera_preview_recovery_v1(
+    database: *const c_char,
+    kit: *const c_char,
+) -> *mut TesseraJob {
+    // SAFETY: both strings satisfy the same requirements as recovery_job.
+    unsafe { recovery_job(database, kit, RecoveryIntent::Preview) }
+}
+
+/// # Safety
+/// All three borrowed strings must be NUL-terminated UTF-8 until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tessera_recover_confirmed_v1(
+    database: *const c_char,
+    kit: *const c_char,
+    confirmed_head: *const c_char,
+) -> *mut TesseraJob {
+    if confirmed_head.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: the caller guarantees a borrowed C string for the duration of this call.
+    let Ok(text) = unsafe { CStr::from_ptr(confirmed_head) }.to_str() else {
+        return ptr::null_mut();
+    };
+    if text.len() != 43 {
+        return ptr::null_mut();
+    }
+    let Ok(head) = key(text) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: both paths satisfy the same requirements as recovery_job.
+    unsafe { recovery_job(database, kit, RecoveryIntent::Confirm(head)) }
+}
+/// Resume only a previously authorized, durable pending takeover.
+/// # Safety
+/// Both borrowed paths must be NUL-terminated UTF-8 until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tessera_resume_recovery_v1(
+    database: *const c_char,
+    kit: *const c_char,
+) -> *mut TesseraJob {
+    // SAFETY: the strings satisfy recovery_job's borrowing contract.
+    unsafe { recovery_job(database, kit, RecoveryIntent::Resume) }
+}
+
+pub(crate) enum RecoveryIntent {
+    Preview,
+    Confirm(Key),
+    Resume,
+}
+
+unsafe fn recovery_job(
+    database: *const c_char,
+    kit: *const c_char,
+    intent: RecoveryIntent,
+) -> *mut TesseraJob {
+    if tessera_capabilities_v1() == 0
+        || database.is_null()
+        || kit.is_null()
+        || matches!(intent, RecoveryIntent::Confirm(ZERO))
+    {
+        return ptr::null_mut();
+    }
+    // SAFETY: strings are valid until return. The worker gets owned copies.
+    let [Ok(db), Ok(file)] = [database, kit].map(|s| unsafe { CStr::from_ptr(s) }.to_str()) else {
+        return ptr::null_mut();
+    };
+    if [db, file]
+        .iter()
+        .any(|s| s.len() > 4096 || !std::path::Path::new(s).is_absolute())
+    {
+        return ptr::null_mut();
+    }
+    let (db, file) = (db.to_owned(), file.to_owned());
+    spawn_job(move || async move { recovery_file(&db, &file, intent).await })
+}
+#[cfg(not(tessera_platform))]
+async fn recovery_file(_: &str, _: &str, _: RecoveryIntent) -> Result<Zeroizing<Vec<u8>>> {
+    Err(Unsupported)
+}
+
+#[cfg(tessera_platform)]
+async fn recovery_file(db: &str, file: &str, intent: RecoveryIntent) -> Result<Zeroizing<Vec<u8>>> {
+    let p = ORIGIN.ok_or(Unsupported)?;
+    let kit = Kit::parse(p, &kit_file(file, None)?)?;
+    recovery_result(
+        db.as_ref(),
+        kit,
+        intent,
+        client::Https::new()?,
+        &mut credentials(db, p)?,
+    )
+    .await
+}
+#[cfg(tessera_platform)]
+pub(crate) async fn recovery_result(
+    db: &std::path::Path,
+    kit: Kit,
+    intent: RecoveryIntent,
+    io: impl client::Transport,
+    keys: &mut impl custos::KeyStore,
+) -> Result<Zeroizing<Vec<u8>>> {
+    use client::{Client, State};
+    use serde_json::json;
+    use store::Store;
+    operation::stage(Stage::Storage);
+    let origin = &kit.origin;
+    let result = match intent {
+        RecoveryIntent::Confirm(_) | RecoveryIntent::Resume => {
+            let store = match intent {
+                RecoveryIntent::Confirm(_) => Store::open(db, origin, keys)?,
+                _ => Store::open_existing(db, origin, keys)?,
+            };
+            let mut client = Client::open(origin, io, store)?;
+            if let RecoveryIntent::Confirm(head) = intent {
+                client.recover_confirmed(&kit, head).await?;
+            } else {
+                // Check the exact client we use below. A stale retry must never
+                // fall through to the fresh takeover path after a store change.
+                if !client.pending_recovery()? {
+                    return Err(Conflict);
+                }
+                client.recover_and_revoke_all(&kit).await?;
+            }
+            let chain = client.membership().ok_or(Denied)?;
+            json!({"state":"recovered","generation":chain.generation,"revision":chain.revision})
+        }
+        RecoveryIntent::Preview => {
+            let preview = if Store::has_saved_identity(db, origin)? {
+                let store = Store::open_read_only(db, origin, keys)?;
+                let client = Client::open(origin, io, store)?;
+                if client.state() == State::Empty {
+                    return Err(Conflict);
+                }
+                client.preview_recovery(&kit).await?
+            } else {
+                kit.preview_new_device(&io).await?
+            };
+            json!({"state":"recoveryPreview","generation":preview.generation,"revision":preview.revision,
+            "deviceCount":preview.device_count,"head":encode(&preview.head),"canRecover":preview.can_recover})
+        }
+    };
+    Ok(Zeroizing::new(
+        serde_json::to_vec(&result).map_err(|_| Invalid)?,
+    ))
+}
+
+/// # Safety
+/// All strings must be valid NUL-terminated UTF-8 until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tessera_rename_device_v1(
+    database: *const c_char,
+    device: *const c_char,
+    revision: u64,
+    previous: *const c_char,
+    name: *const c_char,
+) -> *mut TesseraJob {
+    if tessera_capabilities_v1() == 0
+        || revision == 0
+        || [database, device, previous, name]
+            .iter()
+            .any(|p| p.is_null())
+    {
+        return ptr::null_mut();
+    }
+    // SAFETY: inputs are borrowed until return and copied before scheduling.
+    let [Ok(db), Ok(id), Ok(old), Ok(new)] =
+        [database, device, previous, name].map(|s| unsafe { CStr::from_ptr(s) }.to_str())
+    else {
+        return ptr::null_mut();
+    };
+    if db.len() > 4096 || id.len() != 43 || !valid_device_name(old) || !valid_device_name(new) {
+        return ptr::null_mut();
+    }
+    let Ok(target) = key(id) else {
+        return ptr::null_mut();
+    };
+    let db = db.to_owned();
+    let old = Zeroizing::new(old.to_owned());
+    let new = Zeroizing::new(new.to_owned());
+    spawn_job(move || async move { rename(&db, target, revision, &old, &new) })
+}
+#[cfg(tessera_platform)]
+fn rename(
+    db: &str,
+    target: Key,
+    revision: u64,
+    previous: &str,
+    name: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let p = ORIGIN.ok_or(Unsupported)?;
+    operation::stage(Stage::Storage);
+    let mut store = store::Store::open_existing(db.as_ref(), p, &mut credentials(db, p)?)?;
+    operation::stage(Stage::Rename);
+    operation::reconcile();
+    store.rename_current_device(p, target, revision, previous, name)?;
+    status("renamed")
+}
+#[cfg(not(tessera_platform))]
+fn rename(_: &str, _: Key, _: u64, _: &str, _: &str) -> Result<Zeroizing<Vec<u8>>> {
+    Err(Unsupported)
+}
+
+fn spawn_job<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
+    run: impl FnOnce() -> F + Send + 'static,
+) -> *mut TesseraJob {
+    let (progress, monitor) = operation::monitor();
     let (sender, result) = mpsc::channel();
     let (cancel, stop) = oneshot::channel();
     if std::thread::Builder::new()
@@ -50,24 +371,102 @@ pub unsafe extern "C" fn tessera_start_v1(
                 .enable_all()
                 .build()
             else {
+                monitor.failed(&Unsupported);
+                let _ = sender.send(Err(Unsupported));
                 return;
             };
-            rt.block_on(async move {
+            let result = rt.block_on(async move {
+                let tracked = monitor.track(async move {
+                    let bytes = run().await?;
+                    if bytes.is_empty() || bytes.len() > 16384 {
+                        return Err(Invalid);
+                    }
+                    Ok(bytes)
+                });
                 tokio::select! {biased;
-                _=stop=>{},
-                v=execute(command,&db,&file)=>{let _=sender.send(v);}
+                    _=stop=>None,
+                    v=tracked=>Some(v),
                 }
             });
+            if let Some(value) = result {
+                let _ = sender.send(value);
+            }
         })
         .is_err()
     {
         return ptr::null_mut();
     }
     Box::into_raw(Box::new(TesseraJob {
+        progress,
         result,
+        #[cfg(all(feature = "pairing-preview", tessera_platform))]
+        pairing: None,
         cancel: Some(cancel),
     }))
 }
+/// Layout is frozen in tessera.h. Each field is an unsigned 32-bit integer.
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct TesseraJobStatusV1 {
+    pub stage: u32,
+    pub outcome: u32,
+    pub cause: u32,
+    pub action: u32,
+    pub verified_pages: u32,
+    pub expiry: u32,
+    pub remaining_ms: u32,
+    pub retry_after_ms: u32,
+}
+impl From<operation::Snapshot> for TesseraJobStatusV1 {
+    fn from(s: operation::Snapshot) -> Self {
+        Self {
+            stage: s.stage as u32,
+            outcome: s.outcome as u32,
+            cause: s.cause as u32,
+            action: s.action as u32,
+            verified_pages: s.verified_pages,
+            expiry: s.expiry as u32,
+            remaining_ms: s
+                .remaining
+                .unwrap_or_default()
+                .as_millis()
+                .min(u32::MAX as u128) as u32,
+            retry_after_ms: s
+                .retry_after
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(u32::MAX as u128) as u32,
+        }
+    }
+}
+/// # Safety
+/// Job must be live and exclusively accessed. Output must be writable and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tessera_job_status_v1(
+    job: *const TesseraJob,
+    output: *mut TesseraJobStatusV1,
+) -> i32 {
+    if job.is_null() || output.is_null() {
+        return -1;
+    }
+    // SAFETY: caller supplies a live handle and a separate writable status struct.
+    unsafe {
+        output.write((*job).progress.snapshot().into());
+    }
+    0
+}
+/// # Safety
+/// Job must be live and exclusively accessed. The caller still owns the handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tessera_cancel_v1(job: *mut TesseraJob) {
+    // SAFETY: caller supplies a unique live handle or null.
+    if let Some(job) = unsafe { job.as_mut() }
+        && let Some(stop) = job.cancel.take()
+    {
+        let _ = stop.send(());
+    }
+}
+
 /// # Safety
 /// Job must be live and exclusively accessed. Output must be writable for capacity bytes.
 #[unsafe(no_mangle)]
@@ -83,6 +482,11 @@ pub unsafe extern "C" fn tessera_poll_v1(
     let job = unsafe { &mut *job };
     match job.result.try_recv() {
         Err(mpsc::TryRecvError::Empty) => 0,
+        Err(mpsc::TryRecvError::Disconnected)
+            if job.cancel.is_none() && job.progress.snapshot().outcome == Outcome::Cancelled =>
+        {
+            -7
+        }
         Ok(Ok(b)) if b.len() <= capacity && b.len() <= 16384 => {
             // SAFETY: checked destination capacity. Source is an SDK-owned allocation.
             unsafe { ptr::copy_nonoverlapping(b.as_ptr(), output, b.len()) };
@@ -108,62 +512,82 @@ pub unsafe extern "C" fn tessera_release_v1(job: *mut TesseraJob) {
         }
     }
 }
-#[cfg(not(target_os = "macos"))]
-async fn execute(_: u32, _: &str, _: &str) -> Result<Zeroizing<Vec<u8>>> {
+#[cfg(not(tessera_platform))]
+async fn execute(_: u32, _: &str, _: &str, _: bool) -> Result<Zeroizing<Vec<u8>>> {
     Err(Unsupported)
 }
-#[cfg(target_os = "macos")]
-fn kit_file(file: &str, write: Option<&str>) -> Result<Zeroizing<String>> {
-    use std::{
-        fs::OpenOptions,
-        io::{Read, Seek, Write},
-        os::unix::fs::OpenOptionsExt,
-    };
-    let path = std::path::Path::new(file);
-    if !path.is_absolute() || path.is_symlink() {
-        return Err(Storage);
-    }
-    let mut f = OpenOptions::new()
-        .read(true)
-        .write(write.is_some())
-        .create_new(write.is_some())
-        .mode(0o600)
-        .open(path)
-        .map_err(|_| Storage)?;
-    if !f.metadata().map_err(|_| Storage)?.is_file() {
-        return Err(Storage);
-    }
-    if let Some(s) = write {
-        f.write_all(s.as_bytes())
-            .and_then(|_| f.sync_all())
-            .and_then(|_| f.rewind())
-            .map_err(|_| Storage)?;
-        std::fs::File::open(path.parent().ok_or(Storage)?)
-            .and_then(|d| d.sync_all())
-            .map_err(|_| Storage)?;
-    }
-    let mut s = Zeroizing::new(String::with_capacity(1025));
-    f.take(1025).read_to_string(&mut s).map_err(|_| Storage)?;
-    if s.len() > 1024 {
-        return Err(Invalid);
-    }
-    Ok(s)
+#[cfg(tessera_platform)]
+fn status(state: &str) -> Result<Zeroizing<Vec<u8>>> {
+    Ok(Zeroizing::new(
+        serde_json::to_vec(&serde_json::json!({"state": state})).map_err(|_| Invalid)?,
+    ))
 }
-#[cfg(target_os = "macos")]
-async fn execute(op: u32, db: &str, file: &str) -> Result<Zeroizing<Vec<u8>>> {
-    use client::{Client, Https, ServiceRequest as Req, ServiceResponse as Res};
+#[cfg(tessera_platform)]
+fn membership(chain: &Chain, device: Key, v2: bool) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let mut v = json!({"device":encode(&device),"generation":chain.generation,"rights":chain.device(device,0)?.rights});
+    if v2 {
+        v["state"] = json!("connected");
+        v["revision"] = json!(chain.revision);
+        v["identity"] = json!(encode(&chain.id));
+        v["head"] = json!(encode(&chain.head));
+        v["devices"] = chain
+            .devices
+            .iter()
+            .map(|(id, d)| json!({"id":encode(id),"rights":d.rights}))
+            .collect();
+    }
+    Ok(v)
+}
+#[cfg(tessera_platform)]
+async fn execute(op: u32, db: &str, file: &str, v2: bool) -> Result<Zeroizing<Vec<u8>>> {
+    use client::{Client, Https, ServiceRequest as Req, ServiceResponse as Res, State};
     use serde_json::json;
     let p = ORIGIN.ok_or(Unsupported)?;
-    let store = store::Store::open(db.as_ref(), p, &mut store::MacKeychain)?;
+    operation::stage(Stage::Storage);
+    if v2 && (op == 0 || op >= 3) {
+        if !store::Store::has_saved_identity(db.as_ref(), p)? {
+            return status("empty");
+        }
+        if op == 0 {
+            return status("saved");
+        }
+    }
+    // Refuse malformed kits before creating local storage or opening the keystore.
+    let recovery = if op == 2 {
+        Some(Kit::parse(p, &kit_file(file, None)?)?)
+    } else {
+        None
+    };
+    operation::stage(Stage::Storage);
+    let store = store::Store::open(db.as_ref(), p, &mut credentials(db, p)?)?;
     let mut c = Client::open(p, Https::new()?, store)?;
     if op == 1 {
         let draft = c.prepare()?;
         let read = kit_file(file, Some(&draft.export()))?;
         c.commit_draft(draft, &read)?;
     }
-    if op == 2 {
-        let kit = Kit::parse(p, &kit_file(file, None)?)?;
+    if let Some(kit) = recovery {
         c.recover_and_revoke_all(&kit).await?
+    } else if v2 && op == 3 {
+        match c.state() {
+            State::Empty => return status("empty"),
+            State::Closed => return status("closed"),
+            State::RecoveryRequired => return status("recoveryRequired"),
+            _ => (),
+        }
+        match c.resume().await {
+            Err(Denied) if c.pending_recovery()? => {
+                operation::partial(&Denied);
+                return status("pendingRecovery");
+            }
+            Err(Offline) if c.state() == State::Pending => {
+                operation::partial(&Offline);
+                return status("pending");
+            }
+            Ok(()) if c.state() == State::Closed => return status("closed"),
+            other => other?,
+        }
     } else {
         c.resume().await?
     }
@@ -173,7 +597,15 @@ async fn execute(op: u32, db: &str, file: &str) -> Result<Zeroizing<Vec<u8>>> {
         c.rotate(k, &read).await?
     }
     let chain = c.membership().ok_or(Denied)?;
-    let mut v = json!({"device":encode(&c.device().ok_or(Denied)?),"generation":chain.generation,"rights":chain.device(c.device().ok_or(Denied)?,0)?.rights});
+    let device = c.device().ok_or(Denied)?;
+    let mut v = membership(chain, device, v2)?;
+    if v2 && let Some(name) = c.current_device_name() {
+        v["currentDeviceName"] = json!(name);
+    }
+    if v2 && op <= 4 && chain.device(device, 4).is_err() {
+        v["unavailable"] = json!(true);
+        return Ok(Zeroizing::new(serde_json::to_vec(&v).map_err(|_| Invalid)?));
+    }
     let request = match op {
         5 => Req::Checkout,
         6 => Req::Portal,
@@ -185,8 +617,110 @@ async fn execute(op: u32, db: &str, file: &str) -> Result<Zeroizing<Vec<u8>>> {
             v["active"] = json!(active);
         }
         Ok(Res::HostedUrl(url)) => v["url"] = json!(url),
-        Err(_) if op <= 4 => v["unavailable"] = json!(true),
+        Err(Denied) if v2 => return Err(Denied),
+        Err(e) if op <= 4 => {
+            operation::partial(&e);
+            v["unavailable"] = json!(true)
+        }
         Err(e) => return Err(e),
     }
     Ok(Zeroizing::new(serde_json::to_vec(&v).map_err(|_| Invalid)?))
+}
+
+#[cfg(all(test, tessera_platform))]
+#[test]
+fn membership_versions_only_project_active_device_metadata() {
+    let f: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../tests/fixtures/v1.json")).unwrap();
+    let chain = Chain::read(
+        "https://identity.example",
+        &[decode(f["genesis"].as_str().unwrap()).unwrap()],
+        None,
+    )
+    .unwrap();
+    let id = *chain.devices.keys().next().unwrap();
+    let v1 = membership(&chain, id, false).unwrap();
+    assert_eq!(
+        v1,
+        serde_json::json!({"device":encode(&id),"rights":7,"generation":1})
+    );
+    let v2 = membership(&chain, id, true).unwrap();
+    assert_eq!(
+        v2,
+        serde_json::json!({"state":"connected","device":encode(&id),"rights":7,"generation":1,
+        "revision":1,"identity":encode(&chain.id),"head":encode(&chain.head),"devices":[{"id":encode(&id),"rights":7}]})
+    );
+    assert_eq!(membership(&chain, ZERO, true), Err(Denied));
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+    use crate::operation::{Action, Cause, Expiry, Stage};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn cancellation_wakes_the_worker_and_keeps_the_receipt_readable() {
+        let (send, recv) = mpsc::channel();
+        let job = spawn_job(move || async move {
+            operation::expiring(
+                Stage::Commit,
+                Expiry::Session,
+                Instant::now() + Duration::from_secs(60),
+            );
+            operation::reconcile();
+            send.send(()).unwrap();
+            std::future::pending().await
+        });
+        assert!(!job.is_null());
+        recv.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut status = TesseraJobStatusV1::default();
+        let mut output = [0; 16384];
+        // SAFETY: this test owns the returned job and uses all calls serially.
+        unsafe {
+            assert_eq!(tessera_job_status_v1(job, &mut status), 0);
+            assert_eq!(status.stage, Stage::Commit as u32);
+            assert_eq!(status.expiry, Expiry::Session as u32);
+            assert!((1..=60000).contains(&status.remaining_ms));
+            assert_eq!(tessera_poll_v1(job, output.as_mut_ptr(), output.len()), 0);
+            tessera_cancel_v1(job);
+            tessera_cancel_v1(job);
+            let start = Instant::now();
+            let result = loop {
+                let result = tessera_poll_v1(job, output.as_mut_ptr(), output.len());
+                if result != 0 {
+                    break result;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert_eq!(result, -7);
+            assert_eq!(tessera_job_status_v1(job, &mut status), 0);
+            assert_eq!(status.outcome, Outcome::Cancelled as u32);
+            assert_eq!(status.action, Action::Refresh as u32);
+            assert_eq!(status.cause, Cause::None as u32);
+            assert_eq!(status.remaining_ms, 0);
+            tessera_release_v1(job);
+        }
+    }
+
+    #[cfg(tessera_platform)]
+    #[test]
+    fn usable_membership_does_not_hide_throttled_entitlements() {
+        let (p, job) = operation::observe(async {
+            operation::stage(Stage::Entitlements);
+            let err = operation::http_status(429, Some("90")).unwrap_err();
+            operation::partial(&err);
+            Ok(())
+        });
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(job)
+            .unwrap();
+        let view = TesseraJobStatusV1::from(p.snapshot());
+        assert_eq!(view.outcome, Outcome::Partial as u32);
+        assert_eq!(view.cause, Cause::Throttled as u32);
+        assert!((89000..=90000).contains(&view.retry_after_ms));
+    }
 }

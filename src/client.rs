@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(feature = "pairing-preview")]
 pub mod reservations;
+use crate::operation::{self, Expiry, Stage};
 use crate::reconcile::Replay;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -23,30 +24,54 @@ pub struct Https(reqwest::Client);
 #[cfg(feature = "native")]
 impl Https {
     pub fn new() -> Result<Self> {
-        let c = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .https_only(true)
             .min_tls_version(reqwest::tls::Version::TLS_1_3)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|_| Offline)?;
+            .timeout(std::time::Duration::from_secs(15));
+        #[cfg(tessera_local_tls)]
+        let builder = {
+            // Only the dedicated local build trusts this CA. Keep the original
+            // HTTPS authority, SNI and signature inputs when routing to loopback.
+            let ca = reqwest::Certificate::from_pem(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/loopback-ca.pem"
+            )))
+            .map_err(|_| Unsupported)?;
+            let port = if option_env!("TESSERA_DEV_PAIR_LAB").is_some() {
+                19443
+            } else {
+                18443
+            };
+            builder
+                .no_proxy()
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(ca)
+                .resolve("identity.localhost", ([127, 0, 0, 1], port).into())
+        };
+        let c = builder.build().map_err(|_| Offline)?;
         Ok(Self(c))
     }
 }
 #[cfg(feature = "native")]
 impl Transport for Https {
     async fn post(&self, p: &str, path: &str, h: Headers, b: Vec<u8>) -> Result<Vec<u8>> {
+        #[cfg(tessera_local_tls)]
+        if p != "https://identity.localhost" || !path.starts_with("/v1/") {
+            return Err(Unsupported);
+        }
         let mut req = self.0.post(format!("{p}{path}")).body(b);
         for (k, v) in h {
             req = req.header(k, v)
         }
         let mut response = req.send().await.map_err(|_| Offline)?;
-        match response.status().as_u16() {
-            200 => {}
-            401 => return Err(Denied),
-            404 => return Err(Unsupported),
-            _ => return Err(Offline),
-        }
+        operation::http_status(
+            response.status().as_u16(),
+            response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+        )?;
         let mut bytes = vec![];
         while let Some(chunk) = response.chunk().await.map_err(|_| Offline)? {
             if bytes.len() + chunk.len() > 800_000 {
@@ -57,6 +82,130 @@ impl Transport for Https {
         Ok(bytes)
     }
 }
+struct Endpoint<'a, T> {
+    p: &'a str,
+    io: &'a T,
+}
+impl<T: Transport> Endpoint<'_, T> {
+    async fn post(&self, path: &str, b: Vec<u8>) -> Result<Vec<u8>> {
+        self.io
+            .post(
+                self.p,
+                path,
+                vec![("content-type", "application/json".to_owned())],
+                b,
+            )
+            .await
+    }
+    async fn challenge(&self) -> Result<Key> {
+        let reply: Challenge =
+            serde_json::from_slice(&self.post("/v1/challenge", b"{}".to_vec()).await?)
+                .map_err(|_| Invalid)?;
+        key(&reply.challenge)
+    }
+    async fn page(
+        &self,
+        id: Key,
+        signer: &SigningKey,
+        device: Key,
+        (after, head): (u64, Key),
+    ) -> Result<Page> {
+        let nonce = self.challenge().await?;
+        let msg = cursor_proof(self.p, id, device, nonce, after, head)?;
+        let request = Cursor {
+            id: encode(&id),
+            device: encode(&device),
+            challenge: encode(&nonce),
+            signature: encode(&signer.sign(&msg).to_bytes()),
+            after,
+            head: encode(&head),
+        };
+        let bytes = self
+            .post(
+                "/v1/resolve",
+                serde_json::to_vec(&request).map_err(|_| Invalid)?,
+            )
+            .await?;
+        if bytes.len() > 180_000 {
+            return Err(Invalid);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| Invalid)
+    }
+}
+
+/// A verified snapshot for user review. The head binds the decision to this exact history.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RecoveryPreview {
+    pub generation: u64,
+    pub revision: u64,
+    pub device_count: usize,
+    pub head: Key,
+    /// Local eligibility only. The actual takeover always verifies the kit and history again.
+    pub can_recover: bool,
+}
+impl RecoveryPreview {
+    fn new(chain: Chain, can_recover: bool) -> Self {
+        Self {
+            generation: chain.generation,
+            revision: chain.revision,
+            device_count: chain.devices.len(),
+            can_recover,
+            head: chain.head,
+        }
+    }
+}
+
+impl Kit {
+    /// Only for installations without saved evidence. Otherwise use Client::preview_recovery.
+    pub async fn preview_new_device(&self, io: &impl Transport) -> Result<RecoveryPreview> {
+        Ok(RecoveryPreview::new(
+            self.verified_history(io, None).await?,
+            true,
+        ))
+    }
+
+    async fn verified_history(&self, io: &impl Transport, local: Option<&Local>) -> Result<Chain> {
+        let endpoint = Endpoint {
+            p: &self.origin,
+            io,
+        };
+        let sk = self.signing()?;
+        let mut replay = match local {
+            Some(l) if l.id != self.id => return Err(Conflict),
+            Some(l) => Replay::new(l)?,
+            None => Replay::default(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            operation::expiring(Stage::RecoveryHistory, Expiry::History, deadline);
+            operation::check_deadline(deadline)?;
+            let page = endpoint.page(self.id, &sk, ZERO, replay.cursor()).await?;
+            operation::check_deadline(deadline)?;
+            if page.token.is_some() {
+                return Err(Invalid);
+            }
+            if page.records.is_empty() && !page.more {
+                break;
+            }
+            let more = page.more;
+            replay.append(&self.origin, self.id, page)?;
+            operation::verified_page();
+            operation::check_deadline(deadline)?;
+            if !more {
+                break;
+            }
+        }
+        let chain = replay.finish()?;
+        if chain.devices.is_empty()
+            || chain.recovery != self.keys()?
+            || chain.generation != self.generation
+        {
+            return Err(Denied);
+        }
+        Ok(chain)
+    }
+}
+
 pub struct Client<T> {
     p: String,
     io: T,
@@ -77,8 +226,11 @@ impl Session {
         }
         Ok(Self { token, started })
     }
+    fn deadline(&self) -> Instant {
+        self.started + Duration::from_secs(295)
+    }
     fn current(&self) -> bool {
-        self.started.elapsed() < Duration::from_secs(295)
+        Instant::now() < self.deadline()
     }
 }
 
@@ -123,6 +275,12 @@ impl<T: Transport> Client<T> {
             current: None,
         })
     }
+    /// Remaining local use window, including the existing five-second safety margin.
+    pub fn session_remaining(&self) -> Option<Duration> {
+        self.session
+            .as_ref()
+            .map(|s| s.deadline().saturating_duration_since(Instant::now()))
+    }
     pub fn state(&self) -> State {
         match &self.local {
             None => State::Empty,
@@ -139,6 +297,13 @@ impl<T: Transport> Client<T> {
             _ => State::Locked,
         }
     }
+    /// A denied resume of this operation may require the active kit again.
+    pub fn pending_recovery(&self) -> Result<bool> {
+        match &self.local {
+            Some(l) if !l.pending.is_empty() => Ok(Event::inspect(&l.pending)?.op == "recover"),
+            _ => Ok(false),
+        }
+    }
     /// Discard the session and live view. Drop the client to release the local store.
     pub fn lock(&mut self) {
         self.session = None;
@@ -149,6 +314,12 @@ impl<T: Transport> Client<T> {
     }
     pub fn device(&self) -> Option<Key> {
         self.local.as_ref().map(|l| l.device)
+    }
+    /// Installation-local display text. Never use this as device identity or authority.
+    pub fn current_device_name(&self) -> Option<&str> {
+        let local = self.local.as_ref()?;
+        (self.state() == State::Connected && !local.device_name.is_empty())
+            .then_some(local.device_name.as_str())
     }
     pub fn prepare(&self) -> Result<Draft> {
         if self.local.is_some() {
@@ -184,28 +355,20 @@ impl<T: Transport> Client<T> {
         if self.local.is_some() || d.kit.origin != self.p || d.export().as_str() != readback {
             return Err(Conflict);
         }
+        operation::stage(Stage::Storage);
+        operation::reconcile();
         self.store.save(&d.local)?;
         self.local = Some(d.local);
         Ok(())
     }
-    async fn post(&self, path: &str, b: Vec<u8>) -> Result<Vec<u8>> {
-        self.io
-            .post(
-                &self.p,
-                path,
-                vec![("content-type", "application/json".to_owned())],
-                b,
-            )
-            .await
-    }
-    async fn challenge(&self) -> Result<Key> {
-        let reply: Challenge =
-            serde_json::from_slice(&self.post("/v1/challenge", b"{}".to_vec()).await?)
-                .map_err(|_| Invalid)?;
-        key(&reply.challenge)
+    fn endpoint(&self) -> Endpoint<'_, T> {
+        Endpoint {
+            p: &self.p,
+            io: &self.io,
+        }
     }
     async fn submit(&self, purpose: &str, l: &Local, sk: &SigningKey) -> Result<Vec<u8>> {
-        let nonce = self.challenge().await?;
+        let nonce = self.endpoint().challenge().await?;
         let msg = proof(&self.p, purpose, l.id, l.device, nonce, hash(&l.pending));
         let body = Proof {
             id: encode(&l.id),
@@ -214,58 +377,12 @@ impl<T: Transport> Client<T> {
             signature: encode(&sk.sign(&msg).to_bytes()),
             record: Some(encode(&l.pending)),
         };
-        self.post(
-            &format!("/v1/{purpose}"),
-            serde_json::to_vec(&body).map_err(|_| Invalid)?,
-        )
-        .await
-    }
-    async fn page(
-        &self,
-        l: &Local,
-        signer: &SigningKey,
-        device: Key,
-        (after, head): (u64, Key),
-    ) -> Result<Page> {
-        let nonce = self.challenge().await?;
-        let msg = cursor_proof(&self.p, l.id, device, nonce, after, head)?;
-        let request = Cursor {
-            id: encode(&l.id),
-            device: encode(&device),
-            challenge: encode(&nonce),
-            signature: encode(&signer.sign(&msg).to_bytes()),
-            after,
-            head: encode(&head),
-        };
-        let bytes = self
+        self.endpoint()
             .post(
-                "/v1/resolve",
-                serde_json::to_vec(&request).map_err(|_| Invalid)?,
+                &format!("/v1/{purpose}"),
+                serde_json::to_vec(&body).map_err(|_| Invalid)?,
             )
-            .await?;
-        if bytes.len() > 180_000 {
-            return Err(Invalid);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| Invalid)
-    }
-    async fn history(&self, l: &Local, k: &Kit) -> Result<Chain> {
-        let sk = k.signing()?;
-        let mut replay = Replay::new(l)?;
-        let start = Instant::now();
-        loop {
-            if start.elapsed() >= Duration::from_secs(120) {
-                return Err(Offline);
-            }
-            let page = self.page(l, &sk, ZERO, replay.cursor()).await?;
-            if page.records.is_empty() && !page.more && page.token.is_none() {
-                return replay.finish();
-            }
-            let more = page.more;
-            replay.append(&self.p, l.id, page)?;
-            if !more {
-                return replay.finish();
-            }
-        }
+            .await
     }
     fn install(&mut self, chain: Chain, session: Option<Session>) -> Result<()> {
         let l = self.local.as_ref().ok_or(Denied)?;
@@ -278,8 +395,12 @@ impl<T: Transport> Client<T> {
             let mut next = l.clone();
             next.head = chain.head;
             next.revision = chain.revision;
+            if chain.devices.is_empty() {
+                next.device_name = Zeroizing::new(String::new());
+            }
             next.checkpoint = Some(chain.clone());
             next.pending.clear();
+            operation::stage(Stage::Storage);
             self.store.save(&next)?;
             self.local = Some(next);
         }
@@ -296,15 +417,19 @@ impl<T: Transport> Client<T> {
     }
     /// On a lost close reply the only permissible proof is for the exact signed
     /// tombstone. No server-provided state can close a device by itself.
-    async fn confirm_closed(&mut self) -> Result<()> {
+    async fn confirm_closed(&mut self, deadline: Instant) -> Result<()> {
+        operation::expiring(Stage::Membership, Expiry::History, deadline);
+        operation::check_deadline(deadline)?;
         let l = self.local.as_ref().ok_or(Denied)?;
         let closed = l.checkpoint.as_ref().ok_or(Conflict)?.next(&l.pending)?;
         if !closed.devices.is_empty() {
             return Err(Conflict);
         }
         let page = self
-            .page(l, &l.signing(), l.device, (closed.revision, closed.head))
+            .endpoint()
+            .page(l.id, &l.signing(), l.device, (closed.revision, closed.head))
             .await?;
+        operation::check_deadline(deadline)?;
         if page.more || page.token.is_some() || !page.records.is_empty() {
             return Err(Invalid);
         }
@@ -323,9 +448,13 @@ impl<T: Transport> Client<T> {
         } else {
             Some(Event::inspect(&l.pending)?)
         };
+        if pending.is_some() {
+            operation::reconcile();
+        }
         let op = pending.as_ref().map(|v| v.op.as_str());
         let sk = l.signing();
         if op == Some("create") {
+            operation::stage(Stage::Register);
             let started = Instant::now();
             match self.submit("register", l, &sk).await {
                 Ok(bytes) => {
@@ -343,18 +472,23 @@ impl<T: Transport> Client<T> {
         }
         let mut replay = Replay::new(l)?;
         let mut attempted = None;
-        let start = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            if start.elapsed() >= Duration::from_secs(120) {
-                return Err(Offline);
-            }
+            operation::expiring(Stage::Membership, Expiry::History, deadline);
+            operation::check_deadline(deadline)?;
             let started = Instant::now();
-            let page = match self.page(l, &sk, l.device, replay.cursor()).await {
-                Err(Denied) if op == Some("close") => return self.confirm_closed().await,
+            let page = match self
+                .endpoint()
+                .page(l.id, &sk, l.device, replay.cursor())
+                .await
+            {
+                Err(Denied) if op == Some("close") => return self.confirm_closed(deadline).await,
                 other => other?,
             };
+            operation::check_deadline(deadline)?;
             if !page.records.is_empty() {
                 replay.append(&self.p, l.id, page)?;
+                operation::verified_page();
                 continue;
             }
             if page.more {
@@ -385,11 +519,17 @@ impl<T: Transport> Client<T> {
                 record: encode(&l.pending),
             })
             .map_err(|_| Invalid)?;
+            if deadline <= session.deadline() {
+                operation::expiring(Stage::Commit, Expiry::History, deadline);
+            } else {
+                operation::expiring(Stage::Commit, Expiry::Session, session.deadline());
+            }
+            operation::check_deadline(deadline)?;
             attempted = Some(match self.signed_with("/v1/commit", b, &session).await {
                 Ok(ack) => {
                     Self::check_ack(&ack, &l.pending)?;
                     if op == Some("close") {
-                        return self.confirm_closed().await;
+                        return self.confirm_closed(deadline).await;
                     }
                     Conflict
                 }
@@ -427,6 +567,19 @@ impl<T: Transport> Client<T> {
         }
         if self.state() != State::Connected {
             return Err(Denied);
+        }
+        let stage = match request {
+            ServiceRequest::Checkout => Stage::Checkout,
+            ServiceRequest::Portal => Stage::Portal,
+            ServiceRequest::Entitlements => Stage::Entitlements,
+        };
+        operation::expiring(
+            stage,
+            Expiry::Session,
+            self.session.as_ref().ok_or(Denied)?.deadline(),
+        );
+        if !matches!(request, ServiceRequest::Entitlements) {
+            operation::reconcile();
         }
         let (path, host) = match request {
             ServiceRequest::Checkout => ("/v1/checkout", "https://checkout.stripe.com/"),
@@ -526,6 +679,8 @@ impl<T: Transport> Client<T> {
         .sign(&l.signing());
         c.next(&r)?;
         l.pending = r;
+        operation::stage(Stage::Storage);
+        operation::reconcile();
         if let Err(e) = self.store.save(l) {
             l.pending.clear();
             return Err(e);
@@ -533,7 +688,35 @@ impl<T: Transport> Client<T> {
         self.session = None;
         self.resume().await
     }
+    /// Check an offline backup against signed history without changing this client.
+    /// This contacts the provider. Resolve pending changes separately first.
+    pub async fn preview_recovery(&self, k: &Kit) -> Result<RecoveryPreview> {
+        if k.origin != self.p {
+            return Err(Denied);
+        }
+        let eligible = match self.state() {
+            State::Closed => return Err(Denied),
+            State::Pending => return Err(Conflict),
+            State::Empty | State::RecoveryRequired => true,
+            State::Locked | State::Connected => false,
+        };
+        Ok(RecoveryPreview::new(
+            k.verified_history(&self.io, self.local.as_ref()).await?,
+            eligible,
+        ))
+    }
+
+    /// Start a new takeover only after the user confirms the exact preview.
+    /// A changed history requires a new preview and a new decision.
+    pub async fn recover_confirmed(&mut self, k: &Kit, confirmed_head: Key) -> Result<()> {
+        self.recover_at(k, Some(confirmed_head)).await
+    }
+
     pub async fn recover_and_revoke_all(&mut self, k: &Kit) -> Result<()> {
+        self.recover_at(k, None).await
+    }
+
+    async fn recover_at(&mut self, k: &Kit, confirmed_head: Option<Key>) -> Result<()> {
         if k.origin != self.p {
             return Err(Denied);
         }
@@ -542,10 +725,7 @@ impl<T: Transport> Client<T> {
         }
         let retry = match self.state() {
             State::Empty | State::RecoveryRequired => false,
-            State::Pending
-                if Event::inspect(&self.local.as_ref().ok_or(Conflict)?.pending)?.op
-                    == "recover" =>
-            {
+            State::Pending if confirmed_head.is_none() && self.pending_recovery()? => {
                 match self.resume().await {
                     Err(Denied) => true,
                     result => return result,
@@ -553,16 +733,12 @@ impl<T: Transport> Client<T> {
             }
             _ => return Err(Conflict),
         };
-        let mut l = match &self.local {
-            Some(old) => old.clone(),
-            None => Local::fresh()?,
-        };
-        l.id = k.id;
-        let c = self.history(&l, k).await?;
-        if c.devices.is_empty() || c.recovery != k.keys()? || c.generation != k.generation {
-            return Err(Denied);
+        let c = k.verified_history(&self.io, self.local.as_ref()).await?;
+        if confirmed_head.is_some_and(|head| head != c.head) {
+            return Err(Conflict);
         }
         if retry {
+            let mut l = self.local.clone().ok_or(Conflict)?;
             if c.revision > l.revision {
                 // A lost reply, or another writer won. Never rebase a takeover.
                 // If our new key is active, require fresh device proof on retry.
@@ -579,10 +755,8 @@ impl<T: Transport> Client<T> {
             }
             c.next(&l.pending)?;
         } else {
-            if self.local.is_some() {
-                l = Local::fresh()?;
-                l.id = k.id;
-            }
+            let mut l = Local::fresh()?;
+            l.id = k.id;
             l.revision = c.revision;
             l.head = c.head;
             l.pending = Event {
@@ -601,12 +775,33 @@ impl<T: Transport> Client<T> {
             .sign(&k.signing()?);
             c.next(&l.pending)?;
             l.checkpoint = Some(c);
+            operation::stage(Stage::Storage);
+            operation::reconcile();
             self.store.save(&l)?;
             self.local = Some(l)
         }
         let l = self.local.as_ref().ok_or(Denied)?;
+        operation::stage(Stage::Takeover);
+        operation::reconcile();
         let ack = self.submit("takeover", l, &k.signing()?).await?;
         Self::check_ack(&ack, &l.pending)?;
         self.resume().await
+    }
+}
+
+#[cfg(test)]
+mod expiration_tests {
+    use super::*;
+    #[test]
+    fn session_window_closes_at_the_local_safety_margin() {
+        let token = encode(&[5; 32]);
+        let now = Instant::now();
+        let live = Session::new(&token, now).unwrap();
+        assert_eq!(
+            live.deadline().duration_since(now),
+            Duration::from_secs(295)
+        );
+        let expired = Session::new(&token, now - Duration::from_secs(295)).unwrap();
+        assert!(!expired.current());
     }
 }

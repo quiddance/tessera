@@ -150,3 +150,14 @@ pub fn verify_join(origin: &str, raw: &[u8], now: u64) -> Result<(Ticket, Peer)>
     verify(peer.keys.sign, b, sig)?;
     Ok((t, peer))
 }
+
+/// Single-assignment mailbox. Even frames come from the joining device.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frame {
+    pub session: String,
+    pub expires: u64,
+    pub step: u8,
+    pub payload: String,
+    pub record: Option<String>,
+}

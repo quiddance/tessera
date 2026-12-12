@@ -1,4 +1,5 @@
 pub mod client;
+pub mod operation;
 pub mod pairing;
 mod reconcile;
 pub mod store;
@@ -84,7 +85,10 @@ impl Kit {
             generation: d.u64()?,
             secret: Zeroizing::new(bytes(&mut d)?),
         };
-        if k.generation == 0 || k.id == ZERO || k.export().as_str() != s {
+        if !(1..=i64::MAX as u64).contains(&k.generation)
+            || k.id == ZERO
+            || k.export().as_str() != s
+        {
             return Err(Invalid);
         }
         Ok(k)
@@ -93,6 +97,7 @@ impl Kit {
 #[derive(Clone)]
 struct Local {
     checkpoint: Option<Chain>,
+    device_name: Zeroizing<String>,
     device: Key,
     sign: Zeroizing<Key>,
     kem: Zeroizing<Key>,
@@ -101,10 +106,17 @@ struct Local {
     revision: u64,
     pending: Vec<u8>,
 }
+// Display only. An empty name removes the override. No control or directional formatting.
+fn valid_device_name(name: &str) -> bool {
+    name.len() <= 96 && name == name.trim() && !name.chars().any(|c| c.is_control() ||
+        matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
 impl Local {
     fn fresh() -> Result<Self> {
         Ok(Self {
             checkpoint: None,
+            device_name: Zeroizing::new(String::new()),
             device: random()?,
             sign: Zeroizing::new(random()?),
             kem: Zeroizing::new(random()?),

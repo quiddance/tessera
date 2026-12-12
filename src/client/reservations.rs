@@ -1,4 +1,5 @@
-//! In-memory development reservations only. Never writes a device or issues credentials.
+//! Opt-in reservations and single-use enrollment.
+pub mod enrollment;
 use super::*;
 use crate::pairing::{Invitation, Progress};
 use tessera_wire::reservation::*;
@@ -16,11 +17,14 @@ struct Attempt {
 }
 impl Attempt {
     fn new(ticket: Ticket, state: Progress) -> Result<Self> {
-        let n = now()?;
-        ticket.check(n)?;
+        let started = Instant::now();
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Invalid)?;
+        ticket.check(wall.as_secs())?;
         Ok(Self {
             ticket,
-            deadline: Instant::now() + Duration::from_secs(ticket.expires - n),
+            deadline: started + Duration::from_secs(ticket.expires).saturating_sub(wall),
             state,
         })
     }
@@ -35,6 +39,19 @@ impl Attempt {
         }
         Ok(())
     }
+    fn remaining(&self) -> Duration {
+        if matches!(
+            self.state,
+            Progress::Cancelled | Progress::Expired | Progress::Failed
+        ) {
+            return Duration::ZERO;
+        }
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|now| Duration::from_secs(self.ticket.expires).saturating_sub(now))
+            .unwrap_or_default();
+        wall.min(self.deadline.saturating_duration_since(Instant::now()))
+    }
     fn receipt(&mut self, reply: Result<Vec<u8>>) -> Result<Option<Vec<u8>>> {
         self.alive()?;
         if matches!(reply, Err(Offline)) {
@@ -42,7 +59,7 @@ impl Attempt {
         }
         let parsed = (|| {
             let raw = reply?;
-            if raw.len() > 1536 {
+            if raw.len() > 3200 {
                 return Err(Invalid);
             }
             let r: Receipt = serde_json::from_slice(&raw).map_err(|_| Invalid)?;
@@ -133,6 +150,31 @@ pub enum Mode {
     Mobile,
 }
 
+// Check untrusted scanner/link input before opening platform credentials or SQLite.
+// The actual join repeats the checks to enforce expiry across storage delays.
+#[cfg(all(feature = "native", tessera_platform))]
+pub(crate) fn preflight(p: &str, scheme: &str, mode: u32, input: &[u8]) -> Result<()> {
+    match mode {
+        1 => {
+            Invitation::prefix(p, scheme)?;
+        }
+        2 => {}
+        3 => {
+            Invitation::parse_for(
+                p,
+                scheme,
+                std::str::from_utf8(input).map_err(|_| Invalid)?,
+                now()?,
+            )?;
+        }
+        4 => {
+            Scan::parse(p, input, now()?)?;
+        }
+        _ => return Err(Invalid),
+    }
+    Ok(())
+}
+
 /// Borrows the connected client to pin its provider, session and verified head.
 pub struct Reservation<'a, T> {
     owner: &'a Client<T>,
@@ -221,6 +263,11 @@ impl<T: Transport> Client<T> {
 }
 
 impl<T: Transport> Reservation<'_, T> {
+    /// Local upper bound for this attempt. Always recheck progress before use.
+    pub fn remaining(&mut self) -> Duration {
+        self.progress();
+        self.attempt.remaining()
+    }
     pub fn progress(&mut self) -> Progress {
         if self.attempt.alive().is_err() {
             self.scan = None;
@@ -252,6 +299,13 @@ impl<T: Transport> Reservation<'_, T> {
     }
     async fn send(&self, path: &str) -> Result<Vec<u8>> {
         let session = self.owner.session.as_ref().ok_or(Denied)?;
+        let deadline = self.attempt.deadline.min(session.deadline());
+        let expiry = if deadline == session.deadline() {
+            Expiry::Session
+        } else {
+            Expiry::Pairing
+        };
+        operation::expiring(Stage::Pairing, expiry, deadline);
         self.owner
             .signed_with(path, self.body.clone(), session)
             .await
@@ -304,7 +358,7 @@ impl<T: Transport> Reservation<'_, T> {
             self.proposed = None;
         }
         let raw = self.send("/v1/pair-cancel").await?;
-        if raw.len() > 1536 {
+        if raw.len() > 3200 {
             return Err(Invalid);
         }
         let r: Receipt = serde_json::from_slice(&raw).map_err(|_| Invalid)?;
@@ -318,6 +372,11 @@ impl<T: Transport> Reservation<'_, T> {
     }
 }
 impl<T: Transport> Applicant<'_, T> {
+    /// Local upper bound for this attempt. Always recheck progress before use.
+    pub fn remaining(&mut self) -> Duration {
+        self.progress();
+        self.attempt.remaining()
+    }
     pub fn progress(&mut self) -> Progress {
         if self.attempt.alive().is_err() {
             self.private = None
@@ -334,7 +393,12 @@ impl<T: Transport> Applicant<'_, T> {
             Progress::Waiting | Progress::Requested => {}
             _ => return Err(Denied),
         }
-        let response = self.client.post("/v1/pair-join", self.body.clone()).await;
+        operation::expiring(Stage::Pairing, Expiry::Pairing, self.attempt.deadline);
+        let response = self
+            .client
+            .endpoint()
+            .post("/v1/pair-join", self.body.clone())
+            .await;
         match self.attempt.receipt(response) {
             Ok(None) => {
                 if self.attempt.state == Progress::Waiting {
@@ -364,7 +428,10 @@ mod tests {
             expires: now().unwrap() + TTL,
         };
         let mut attempt = Attempt::new(ticket, Progress::Waiting).unwrap();
+        assert!(!attempt.remaining().is_zero());
+        assert!(attempt.remaining() <= Duration::from_secs(TTL));
         attempt.deadline = Instant::now();
+        assert!(attempt.remaining().is_zero());
         assert!(
             attempt
                 .receipt(Ok(serde_json::to_vec(&ticket.receipt(None)).unwrap()))
@@ -380,6 +447,7 @@ mod tests {
             Err(Conflict)
         );
         assert_eq!(live.state, Progress::Failed);
+        assert!(live.remaining().is_zero());
     }
     #[test]
     fn independent_reservation_fixtures() {

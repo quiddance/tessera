@@ -390,6 +390,8 @@ impl Chain {
             "recover" if self.revision > 0 && !self.devices.is_empty() && e.actor == ZERO => {
                 self.recovery.sign
             }
+            #[cfg(feature = "pairing-preview")]
+            "enroll" => self.device(e.actor, 1)?.keys.sign,
             "rotate" | "revoke" | "permissions" | "close" => self.device(e.actor, 1)?.keys.sign,
             _ => return Err(Denied),
         };
@@ -407,22 +409,24 @@ impl Chain {
         } else if e.recovery != self.recovery || e.generation != self.generation {
             return Err(Denied);
         }
-        if matches!(op, "create" | "recover") {
+        if matches!(op, "create" | "recover" | "enroll") {
             e.keys.check()?;
             if e.target == ZERO
-                || e.rights != 7
+                || e.rights != if op == "enroll" { 4 } else { 7 }
                 || !self.used.insert(e.target)
                 || !self.used.insert(e.keys.sign)
                 || !self.used.insert(e.keys.kem)
             {
                 return Err(Invalid);
             }
-            self.devices.clear();
+            if op != "enroll" {
+                self.devices.clear();
+            }
             self.devices.insert(
                 e.target,
                 Device {
                     keys: e.keys,
-                    rights: 7,
+                    rights: e.rights,
                 },
             );
         } else {

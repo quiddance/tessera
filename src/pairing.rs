@@ -1,4 +1,4 @@
-//! Invitation parser and shared progress model. There is no authorization path until PAKE review.
+//! Invitation parser and shared progress model. Public progress alone can never authorize a transition.
 use super::*;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Progress {
@@ -21,7 +21,7 @@ impl Invitation {
     pub fn parse(origin: &str, link: &str, now: u64) -> Result<Self> {
         Self::parse_for(origin, "aven", link, now)
     }
-    fn prefix(origin: &str, scheme: &str) -> Result<String> {
+    pub(crate) fn prefix(origin: &str, scheme: &str) -> Result<String> {
         provider(origin)?;
         if scheme.len() > 32
             || !scheme.starts_with(|c: char| c.is_ascii_lowercase())

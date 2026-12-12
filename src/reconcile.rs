@@ -2,6 +2,7 @@
 use super::*;
 use tessera_wire::http::{PAGE_SIZE, Page};
 
+#[derive(Default)]
 pub(crate) struct Replay {
     chain: Option<Chain>,
     pin: Option<(u64, Key)>,
@@ -31,6 +32,10 @@ impl Replay {
         })
     }
 
+    #[cfg(feature = "pairing-preview")]
+    pub fn chain_ref(&self) -> Result<&Chain> {
+        self.chain.as_ref().ok_or(Invalid)
+    }
     pub fn cursor(&self) -> (u64, Key) {
         self.chain
             .as_ref()

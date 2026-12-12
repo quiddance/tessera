@@ -331,48 +331,48 @@ fn replay_requires_signed_continuity_and_pin() {
     }
 }
 
+use crate::store::{SealedRow, SealedRows, Store};
+use custos::{Id, KeyStore, SecretKey};
+use std::sync::{Arc, Mutex};
+#[derive(Default)]
+struct KeysForTest(Option<(Id, SecretKey)>);
+impl KeyStore for KeysForTest {
+    fn store_new(&mut self, id: Id, key: &SecretKey) -> custos::Result<()> {
+        assert!(self.0.is_none());
+        self.0 = Some((id, SecretKey::from_bytes(key.expose())?));
+        Ok(())
+    }
+    fn load(&mut self, id: Id) -> custos::Result<SecretKey> {
+        let (stored, secret) = self.0.as_ref().unwrap();
+        assert!(id == *stored);
+        SecretKey::from_bytes(secret.expose())
+    }
+}
+#[derive(Default, Clone)]
+struct Memory(Arc<Mutex<Option<SealedRow>>>);
+impl SealedRows for Memory {
+    fn read(&mut self, _: Key) -> Result<Option<SealedRow>> {
+        Ok(self.0.lock().unwrap().as_ref().map(|row| SealedRow {
+            credential: row.credential,
+            version: row.version,
+            ciphertext: row.ciphertext.clone(),
+        }))
+    }
+    fn commit(&mut self, _: Key, row: &SealedRow) -> Result<()> {
+        let mut slot = self.0.lock().unwrap();
+        if slot.as_ref().map_or(0, |v| v.version + 1) != row.version {
+            return Err(Conflict);
+        }
+        *slot = Some(SealedRow {
+            credential: row.credential,
+            version: row.version,
+            ciphertext: row.ciphertext.clone(),
+        });
+        Ok(())
+    }
+}
 #[test]
 fn portable_store_rejects_stale_writes_and_modified_rows() {
-    use crate::store::{SealedRow, SealedRows, Store};
-    use custos::{Id, KeyStore, SecretKey};
-    use std::sync::{Arc, Mutex};
-    #[derive(Default)]
-    struct KeysForTest(Option<(Id, SecretKey)>);
-    impl KeyStore for KeysForTest {
-        fn store_new(&mut self, id: Id, key: &SecretKey) -> custos::Result<()> {
-            assert!(self.0.is_none());
-            self.0 = Some((id, SecretKey::from_bytes(key.expose())?));
-            Ok(())
-        }
-        fn load(&mut self, id: Id) -> custos::Result<SecretKey> {
-            let (stored, secret) = self.0.as_ref().unwrap();
-            assert!(id == *stored);
-            SecretKey::from_bytes(secret.expose())
-        }
-    }
-    #[derive(Default, Clone)]
-    struct Memory(Arc<Mutex<Option<SealedRow>>>);
-    impl SealedRows for Memory {
-        fn read(&mut self, _: Key) -> Result<Option<SealedRow>> {
-            Ok(self.0.lock().unwrap().as_ref().map(|row| SealedRow {
-                credential: row.credential,
-                version: row.version,
-                ciphertext: row.ciphertext.clone(),
-            }))
-        }
-        fn commit(&mut self, _: Key, row: &SealedRow) -> Result<()> {
-            let mut slot = self.0.lock().unwrap();
-            if slot.as_ref().map_or(0, |v| v.version + 1) != row.version {
-                return Err(Conflict);
-            }
-            *slot = Some(SealedRow {
-                credential: row.credential,
-                version: row.version,
-                ciphertext: row.ciphertext.clone(),
-            });
-            Ok(())
-        }
-    }
     let db = Memory::default();
     let mut keys = KeysForTest::default();
     let mut open = || Store::with_backend(db.clone(), P, &mut keys).unwrap();
@@ -414,4 +414,180 @@ fn page_requires_explicit_token_and_unambiguous_fields() {
     assert!(
         serde_json::from_str::<http::Page>(r#"{"records":[],"more":false,"token":null}"#).is_ok()
     );
+}
+
+#[test]
+fn encrypted_device_name_round_trips_without_changing_authority() {
+    let db = Memory::default();
+    let mut keys = KeysForTest::default();
+    let mut open = || Store::with_backend(db.clone(), P, &mut keys).unwrap();
+    let mut l = device_with_checkpoint();
+    let mut store = open();
+    store.save_v1_fixture(&l).unwrap();
+    assert_eq!(
+        store.rename_current_device(P, l.device, 1, "", "Desk"),
+        Err(Conflict)
+    );
+    store.save(&l).unwrap();
+    let mut stale = open();
+    let id = l.device;
+    let name = "Work laptop · თბილისი";
+    assert_eq!(
+        store.rename_current_device(P, id, 2, "", name),
+        Err(Conflict)
+    );
+    assert_eq!(
+        store.rename_current_device(P, ZERO, 1, "", name),
+        Err(Conflict)
+    );
+    assert_eq!(
+        store.rename_current_device("https://other.example", id, 1, "", name),
+        Err(Storage)
+    );
+    for invalid in [
+        " Desk",
+        "Desk ",
+        "bad\nlabel",
+        "a\u{202e}bc",
+        "bad\0name",
+        &"λ".repeat(49),
+    ] {
+        assert_eq!(
+            store.rename_current_device(P, id, 1, "", invalid),
+            Err(Invalid)
+        );
+    }
+    store.rename_current_device(P, id, 1, "", name).unwrap();
+    assert_eq!(
+        stale.rename_current_device(P, id, 1, "", "Stale"),
+        Err(Conflict)
+    );
+    assert_eq!(
+        open().rename_current_device(P, id, 1, "", "Stale"),
+        Err(Conflict)
+    );
+    let ciphertext = db.0.lock().unwrap().as_ref().unwrap().ciphertext.clone();
+    assert!(!ciphertext.windows(name.len()).any(|w| w == name.as_bytes()));
+    let restored = open().load(P).unwrap().unwrap();
+    assert_eq!(restored.device_name.as_str(), name);
+    assert_eq!(restored.pin(), l.pin());
+    assert_eq!(restored.keys(), l.keys());
+    assert_eq!(restored.id, l.id);
+    assert_eq!(
+        restored.checkpoint.unwrap().checkpoint(),
+        l.checkpoint.as_ref().unwrap().checkpoint()
+    );
+    let limit = "λ".repeat(48);
+    store.rename_current_device(P, id, 1, name, &limit).unwrap();
+    store.rename_current_device(P, id, 1, &limit, "").unwrap();
+    assert!(open().load(P).unwrap().unwrap().device_name.is_empty());
+    l.pending = vec![1];
+    store.save(&l).unwrap();
+    assert_eq!(
+        store.rename_current_device(P, id, 1, "", name),
+        Err(Conflict)
+    );
+}
+
+fn device_with_checkpoint() -> Local {
+    let mut l = Local::fresh().unwrap();
+    let k = Kit::parse(P, fixture()["kit"].as_str().unwrap()).unwrap();
+    let create = Event {
+        origin: P.into(),
+        op: "create".into(),
+        id: ZERO,
+        prev: ZERO,
+        revision: 1,
+        actor: ZERO,
+        target: l.device,
+        keys: l.keys(),
+        rights: 7,
+        recovery: k.keys().unwrap(),
+        generation: 1,
+    }
+    .sign(&l.signing());
+    let chain = Chain::read(P, &[create], None).unwrap();
+    l.id = chain.id;
+    l.head = chain.head;
+    l.revision = chain.revision;
+    l.checkpoint = Some(chain);
+    l
+}
+
+#[cfg(all(tessera_platform, feature = "native"))]
+#[test]
+fn sqlite_device_name_survives_reopen_and_cannot_create_a_provider() {
+    let file = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "tessera-name-{}.sqlite",
+        encode(&Id::random().unwrap().0)
+    ));
+    let mut keys = KeysForTest::default();
+    let l = device_with_checkpoint();
+    Store::open(&file, P, &mut keys).unwrap().save(&l).unwrap();
+    let other = "https://other.example";
+    assert!(matches!(
+        Store::open_existing(&file, other, &mut keys),
+        Err(Conflict)
+    ));
+    assert!(!Store::has_saved_identity(&file, other).unwrap());
+    let name = "Synthetic laptop";
+    Store::open_existing(&file, P, &mut keys)
+        .unwrap()
+        .rename_current_device(P, l.device, l.revision, "", name)
+        .unwrap();
+    let blob = std::fs::read(&file).unwrap();
+    assert!(!blob.windows(name.len()).any(|part| part == name.as_bytes()));
+    let restored = Store::open(&file, P, &mut keys)
+        .unwrap()
+        .load(P)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.device_name.as_str(), name);
+    assert_eq!(restored.pin(), l.pin());
+    std::fs::remove_file(file).unwrap();
+}
+
+mod recovery;
+
+#[cfg(feature = "desktop-credentials")]
+pub(crate) fn desktop_roundtrip<K: KeyStore>(keys: impl Fn() -> K) -> Id {
+    let db = Memory::default();
+    let open = || Store::with_backend(db.clone(), P, &mut keys()).unwrap();
+    let local = device_with_checkpoint();
+    open().save(&local).unwrap();
+    let restored = open().load(P).unwrap().unwrap();
+    assert_eq!(restored.pin(), local.pin());
+    assert_eq!(restored.keys(), local.keys());
+    db.0.lock().unwrap().as_ref().unwrap().credential
+}
+
+#[cfg(feature = "desktop-credentials")]
+#[test]
+fn failed_credential_readback_never_commits_or_replaces_a_reference() {
+    struct Unavailable;
+    impl KeyStore for Unavailable {
+        fn store_new(&mut self, _: Id, _: &SecretKey) -> custos::Result<()> {
+            Ok(())
+        }
+        fn load(&mut self, _: Id) -> custos::Result<SecretKey> {
+            Err(custos::Error::Unavailable)
+        }
+    }
+    let db = Memory::default();
+    let denied = || Store::with_backend(db.clone(), P, &mut Unavailable);
+    assert!(matches!(denied(), Err(Storage)));
+    assert!(db.0.lock().unwrap().is_none());
+    let mut keys = KeysForTest::default();
+    let local = device_with_checkpoint();
+    Store::with_backend(db.clone(), P, &mut keys)
+        .unwrap()
+        .save(&local)
+        .unwrap();
+    assert!(matches!(denied(), Err(Storage)));
+    let restored = Store::with_backend(db, P, &mut keys)
+        .unwrap()
+        .load(P)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.keys(), local.keys());
 }

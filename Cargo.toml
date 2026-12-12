@@ -12,11 +12,18 @@ publish = false
 crate-type = ["rlib","cdylib","staticlib"]
 
 [features]
-pairing-preview = ["tessera-wire/pairing-preview"]
+mobile-credentials = ["dep:cc","dep:rustix"]
+desktop-credentials = ["dep:windows-sys", "dep:secret-service", "dep:rustix"]
+pairing-preview = ["tessera-wire/pairing-preview", "dep:pakery-spake2", "dep:pakery-core", "dep:pakery-crypto", "dep:getrandom", "dep:rand_core"]
 default = ["native"]
 native = ["dep:rusqlite", "dep:reqwest", "dep:tokio", "dep:security-framework"]
 
 [dependencies]
+pakery-spake2={version="=0.6.2",optional=true}
+pakery-core={version="=0.6.2",optional=true}
+pakery-crypto={version="=0.6.2",optional=true,default-features=false,features=["p256","spake2"]}
+getrandom={version="0.4",optional=true,features=["sys_rng"]}
+rand_core={version="0.10",optional=true}
 tessera-wire = {path="wire"}
 custos = {path="../custos", default-features=false}
 ed25519-dalek = "3"
@@ -33,3 +40,16 @@ rusqlite = {optional=true,version="0.43",features=["bundled"]}
 tokio = {optional=true,version="1",features=["rt","macros","sync","time","net"]}
 [target.'cfg(target_os="macos")'.dependencies]
 security-framework = {version="3.7",optional=true}
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version="0.61.2", optional=true, features=["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_WindowsProgramming"]}
+
+[target.'cfg(target_os="linux")'.dependencies]
+rustix = {version="1", optional=true, features=["fs"]}
+secret-service = {version="6", optional=true, features=["crypto-rust"]}
+
+[target.'cfg(target_os="android")'.dependencies]
+rustix={version="1",features=["fs"],optional=true}
+
+[build-dependencies]
+cc={version="1",optional=true}

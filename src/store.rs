@@ -52,7 +52,44 @@ pub struct Store {
     root: SecretKey,
     version: i64,
 }
+fn storage_namespace(origin: &str) -> Key {
+    hash(format!("QUiDDANCE-V1/storage/{origin}").as_bytes())
+}
+
 impl Store {
+    /// Local presentation hint only. Does not open the keystore or authorize any operation.
+    #[cfg(feature = "native")]
+    pub fn has_saved_identity(path: &std::path::Path, origin: &str) -> Result<bool> {
+        use rusqlite::OpenFlags;
+        provider(origin)?;
+        if !path.is_absolute() {
+            return Err(Storage);
+        }
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Ok(meta) if meta.is_file() => (),
+            _ => return Err(Storage),
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| Storage)?;
+        let row = db
+            .query_row(
+                "SELECT version, length(ciphertext) FROM secret WHERE namespace=?",
+                [storage_namespace(origin)],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()
+            .map_err(|_| Storage)?;
+        match row {
+            None | Some((0, None)) => Ok(false),
+            Some((v, Some(n))) if v > 0 && n > 0 && n <= MAX_SEALED as i64 => Ok(true),
+            _ => Err(Storage),
+        }
+    }
+
     #[cfg(feature = "native")]
     pub fn open(path: &std::path::Path, origin: &str, keys: &mut impl KeyStore) -> Result<Self> {
         if !path.is_absolute() || path.is_symlink() {
@@ -82,12 +119,56 @@ impl Store {
         Self::with_backend(db, origin, keys)
     }
     pub fn with_backend(
-        mut db: impl SealedRows + 'static,
+        db: impl SealedRows + 'static,
         origin: &str,
         keys: &mut impl KeyStore,
     ) -> Result<Self> {
+        Self::open_backend(db, origin, keys, true)
+    }
+    #[cfg(all(feature = "native", tessera_platform))]
+    pub(crate) fn open_read_only(
+        path: &std::path::Path,
+        origin: &str,
+        keys: &mut impl KeyStore,
+    ) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err(Storage);
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| Storage)?;
+        Self::open_backend(db, origin, keys, false)
+    }
+    #[cfg(all(feature = "native", tessera_platform))]
+    pub(crate) fn open_existing(
+        path: &std::path::Path,
+        origin: &str,
+        keys: &mut impl KeyStore,
+    ) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Err(Storage);
+        }
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| Storage)?;
+        db.execute_batch("PRAGMA fullfsync=ON; PRAGMA synchronous=EXTRA; PRAGMA secure_delete=ON;")
+            .map_err(|_| Storage)?;
+        Self::open_backend(db, origin, keys, false)
+    }
+    fn open_backend(
+        mut db: impl SealedRows + 'static,
+        origin: &str,
+        keys: &mut impl KeyStore,
+        create: bool,
+    ) -> Result<Self> {
         provider(origin)?;
-        let namespace = hash(format!("QUiDDANCE-V1/storage/{origin}").as_bytes());
+        let namespace = storage_namespace(origin);
         let (credential, root, version) = if let Some(row) = db.read(namespace)? {
             if row.version < 0 {
                 return Err(Storage);
@@ -98,6 +179,9 @@ impl Store {
                 row.version,
             )
         } else {
+            if !create {
+                return Err(Conflict);
+            }
             let id = Id::random().map_err(|_| Entropy)?;
             let root = SecretKey::generate().map_err(|_| Entropy)?;
             keys.store_new(id, &root).map_err(|_| Storage)?;
@@ -131,7 +215,7 @@ impl Store {
         Ok(XChaCha20Poly1305::new((&*k).into()))
     }
     pub(crate) fn load(&mut self, p: &str) -> Result<Option<Local>> {
-        if self.namespace != hash(format!("QUiDDANCE-V1/storage/{p}").as_bytes()) {
+        if self.namespace != storage_namespace(p) {
             return Err(Storage);
         }
         let row = self.db.read(self.namespace)?.ok_or(Storage)?;
@@ -159,11 +243,12 @@ impl Store {
         );
         let mut d = Decoder::new(&clear[..]);
         let format = (d.array()?, d.u8()?);
-        if !matches!(format, (Some(8), 1) | (Some(9), 2)) {
+        if !matches!(format, (Some(8), 1) | (Some(9), 2) | (Some(10), 3)) {
             return Err(Storage);
         }
         let mut local = Local {
             checkpoint: None,
+            device_name: Zeroizing::new(String::new()),
             device: bytes(&mut d)?,
             sign: Zeroizing::new(bytes(&mut d)?),
             kem: Zeroizing::new(bytes(&mut d)?),
@@ -172,7 +257,7 @@ impl Store {
             head: bytes(&mut d)?,
             pending: d.bytes()?.to_vec(),
         };
-        if format.1 == 2 {
+        if format.1 >= 2 {
             let blob = d.bytes()?;
             if !blob.is_empty() {
                 let c = Chain::restore_local(p, blob)?;
@@ -182,10 +267,46 @@ impl Store {
                 local.checkpoint = Some(c);
             }
         }
+        if format.1 == 3 {
+            let name = d.str()?;
+            if name.is_empty() || !valid_device_name(name) {
+                return Err(Storage);
+            }
+            local.device_name = Zeroizing::new(name.to_owned());
+        }
         if d.position() != clear.len() {
             return Err(Storage);
         }
         Ok(Some(local))
+    }
+    /// Rename this installation only against the displayed checkpoint and name.
+    /// No transport, membership event, credential creation or pending-operation replay.
+    pub fn rename_current_device(
+        &mut self,
+        origin: &str,
+        device: Key,
+        revision: u64,
+        previous: &str,
+        name: &str,
+    ) -> Result<()> {
+        if !valid_device_name(name) || !valid_device_name(previous) {
+            return Err(Invalid);
+        }
+        let mut l = self.load(origin)?.ok_or(Conflict)?;
+        let chain = l.checkpoint.as_ref().ok_or(Conflict)?;
+        if !l.pending.is_empty()
+            || l.device != device
+            || l.revision != revision
+            || l.device_name.as_str() != previous
+            || chain.device(device, 0)?.keys != l.keys()
+        {
+            return Err(Conflict);
+        }
+        if previous == name {
+            return Ok(());
+        }
+        l.device_name = Zeroizing::new(name.to_owned());
+        self.save(&l)
     }
     pub(crate) fn save(&mut self, l: &Local) -> Result<()> {
         let checkpoint = l
@@ -197,9 +318,10 @@ impl Store {
             return Err(Storage);
         }
         let mut e = Encoder::new(Vec::with_capacity(4096 + checkpoint.len()));
-        e.array(9)
+        let named = !l.device_name.is_empty();
+        e.array(if named { 10 } else { 9 })
             .unwrap()
-            .u8(2)
+            .u8(if named { 3 } else { 2 })
             .unwrap()
             .bytes(&l.device)
             .unwrap()
@@ -217,6 +339,9 @@ impl Store {
             .unwrap()
             .bytes(&checkpoint)
             .unwrap();
+        if named {
+            e.str(&l.device_name).unwrap();
+        }
         let clear = Zeroizing::new(e.into_writer());
         self.seal(&clear)
     }
@@ -298,3 +423,48 @@ impl Store {
         self.seal(&Zeroizing::new(e.into_writer()))
     }
 }
+
+#[cfg(all(test, feature = "native"))]
+#[test]
+fn local_presence_is_read_only_and_provider_scoped() {
+    let p = "https://identity.example";
+    let file = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "tessera-presence-{}.sqlite",
+        encode(&Id::random().unwrap().0)
+    ));
+    let inspect = || Store::has_saved_identity(&file, p);
+    assert_eq!(inspect(), Ok(false));
+    assert!(!file.exists());
+    let db = Connection::open(&file).unwrap();
+    assert_eq!(inspect(), Err(Storage));
+    db.execute_batch("CREATE TABLE secret(namespace BLOB PRIMARY KEY, credential BLOB, version INTEGER, ciphertext BLOB)").unwrap();
+    let ns = storage_namespace(p);
+    db.execute(
+        "INSERT INTO secret VALUES (?, ?, 0, NULL)",
+        params![ns, [0u8; 16]],
+    )
+    .unwrap();
+    assert_eq!(inspect(), Ok(false));
+    db.execute("UPDATE secret SET version=1", []).unwrap();
+    assert_eq!(inspect(), Err(Storage));
+    db.execute("UPDATE secret SET ciphertext=zeroblob(128)", [])
+        .unwrap();
+    let before = std::fs::read(&file).unwrap();
+    assert_eq!(inspect(), Ok(true));
+    assert_eq!(
+        Store::has_saved_identity(&file, "https://other.example"),
+        Ok(false)
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    drop(db);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[cfg(any(
+    all(
+        feature = "desktop-credentials",
+        any(test, windows, target_os = "linux")
+    ),
+    all(tessera_platform, any(target_os = "ios", target_os = "android"))
+))]
+pub mod desktop;
