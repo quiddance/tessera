@@ -1,0 +1,15 @@
+[package]
+name = "tessera-wire"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+minicbor = {version="2.3",features=["std"]}
+ed25519-dalek = "3"
+curve25519-dalek = "5.1"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.4"
+serde = {version="1",features=["derive"]}
+thiserror = "2"
