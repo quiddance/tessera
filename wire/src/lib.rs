@@ -239,7 +239,7 @@ pub struct Chain {
 impl Chain {
     pub fn read(origin: &str, records: &[Vec<u8>], pin: Option<(u64, Key)>) -> Result<Self> {
         provider(origin)?;
-        if records.is_empty() || records.len() > 256 {
+        if records.is_empty() || records.len() > http::LEGACY_LIMIT {
             return Err(Invalid);
         }
         if let Some((n, h)) = pin
@@ -263,13 +263,118 @@ impl Chain {
         Ok(s)
     }
     pub fn next(&self, r: &[u8]) -> Result<Self> {
-        let mut s = self.clone();
-        s.apply(r)?;
-        Ok(s)
+        self.clone().advance(r)
+    }
+    /// Consume the old state. A partially validated transition never escapes.
+    pub fn advance(mut self, r: &[u8]) -> Result<Self> {
+        self.apply(r)?;
+        Ok(self)
+    }
+    /// Private local cache format. Never send this representation to a peer.
+    pub fn checkpoint(&self) -> Vec<u8> {
+        let mut e = Encoder::new(Vec::new());
+        e.array(10)
+            .unwrap()
+            .u8(1)
+            .unwrap()
+            .str(&self.origin)
+            .unwrap()
+            .bytes(&self.id)
+            .unwrap()
+            .u64(self.revision)
+            .unwrap()
+            .bytes(&self.head)
+            .unwrap()
+            .u64(self.generation)
+            .unwrap()
+            .bytes(&self.recovery.sign)
+            .unwrap()
+            .bytes(&self.recovery.kem)
+            .unwrap()
+            .array(self.devices.len() as u64)
+            .unwrap();
+        for (id, d) in &self.devices {
+            e.array(4)
+                .unwrap()
+                .bytes(id)
+                .unwrap()
+                .bytes(&d.keys.sign)
+                .unwrap()
+                .bytes(&d.keys.kem)
+                .unwrap()
+                .u8(d.rights)
+                .unwrap();
+        }
+        e.array(self.used.len() as u64).unwrap();
+        for k in &self.used {
+            e.bytes(k).unwrap();
+        }
+        e.into_writer()
+    }
+    /// Only for plaintext authenticated by the local store. Network histories must
+    /// pass through read/advance, even when a server supplies a matching head.
+    pub fn restore_local(origin: &str, input: &[u8]) -> Result<Self> {
+        let mut d = Decoder::new(input);
+        if d.array()? != Some(10) || d.u8()? != 1 || d.str()? != origin {
+            return Err(Invalid);
+        }
+        let id = bytes(&mut d)?;
+        let revision = d.u64()?;
+        let head = bytes(&mut d)?;
+        let generation = d.u64()?;
+        let recovery = Keys {
+            sign: bytes(&mut d)?,
+            kem: bytes(&mut d)?,
+        };
+        if revision == 0 || revision > i64::MAX as u64 || generation == 0 || generation > revision {
+            return Err(Invalid);
+        }
+        let mut devices = BTreeMap::new();
+        for _ in 0..d.array()?.ok_or(Invalid)? {
+            if d.array()? != Some(4) {
+                return Err(Invalid);
+            }
+            let device = bytes(&mut d)?;
+            let keys = Keys {
+                sign: bytes(&mut d)?,
+                kem: bytes(&mut d)?,
+            };
+            let rights = d.u8()?;
+            if rights > 7 || devices.insert(device, Device { keys, rights }).is_some() {
+                return Err(Invalid);
+            }
+        }
+        let mut used = std::collections::BTreeSet::new();
+        for _ in 0..d.array()?.ok_or(Invalid)? {
+            if !used.insert(bytes(&mut d)?) {
+                return Err(Invalid);
+            }
+        }
+        if d.position() != input.len()
+            || !used.contains(&recovery.sign)
+            || !used.contains(&recovery.kem)
+            || devices.iter().any(|(id, device)| {
+                !used.contains(id)
+                    || !used.contains(&device.keys.sign)
+                    || !used.contains(&device.keys.kem)
+            })
+        {
+            return Err(Invalid);
+        }
+        Ok(Self {
+            id,
+            head,
+            revision,
+            recovery,
+            generation,
+            devices,
+            used,
+            origin: origin.into(),
+        })
     }
     fn apply(&mut self, r: &[u8]) -> Result<()> {
         let (e, sig) = Event::parse(r)?;
-        if self.revision >= 256
+        if self.revision >= i64::MAX as u64
             || e.id != self.id
             || e.origin != self.origin
             || e.prev != self.head

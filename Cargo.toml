@@ -11,9 +11,13 @@ publish = false
 [lib]
 crate-type = ["rlib","cdylib","staticlib"]
 
+[features]
+default = ["native"]
+native = ["dep:rusqlite", "dep:reqwest", "dep:tokio", "dep:security-framework"]
+
 [dependencies]
 tessera-wire = {path="wire"}
-custos = {path="../custos"}
+custos = {path="../custos", default-features=false}
 ed25519-dalek = "3"
 hpke = {version="0.15.2",default-features=false,features=["x25519","chacha","alloc","getrandom"]}
 hkdf = "0.12"
@@ -22,9 +26,9 @@ chacha20poly1305 = "0.10"
 zeroize = "1.9"
 serde_json = "1"
 minicbor = {version="2.3",features=["std"]}
-reqwest = {version="0.12",default-features=false,features=["rustls-tls","json"]}
+reqwest = {optional=true,version="0.12",default-features=false,features=["rustls-tls","json"]}
 
-rusqlite = {version="0.43",features=["bundled"]}
-tokio = {version="1",features=["rt","macros","sync","time","net"]}
+rusqlite = {optional=true,version="0.43",features=["bundled"]}
+tokio = {optional=true,version="1",features=["rt","macros","sync","time","net"]}
 [target.'cfg(target_os="macos")'.dependencies]
-security-framework = "3.7"
+security-framework = {version="3.7",optional=true}

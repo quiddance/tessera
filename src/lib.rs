@@ -1,5 +1,6 @@
 pub mod client;
 pub mod pairing;
+mod reconcile;
 pub mod store;
 use Error::*;
 use ed25519_dalek::{Signer, SigningKey};
@@ -89,7 +90,9 @@ impl Kit {
         Ok(k)
     }
 }
+#[derive(Clone)]
 struct Local {
+    checkpoint: Option<Chain>,
     device: Key,
     sign: Zeroizing<Key>,
     kem: Zeroizing<Key>,
@@ -101,6 +104,7 @@ struct Local {
 impl Local {
     fn fresh() -> Result<Self> {
         Ok(Self {
+            checkpoint: None,
             device: random()?,
             sign: Zeroizing::new(random()?),
             kem: Zeroizing::new(random()?),
@@ -120,6 +124,7 @@ impl Local {
         (self.revision > 0).then_some((self.revision, self.head))
     }
 }
+#[cfg(feature = "native")]
 pub mod ffi;
 
 #[cfg(test)]

@@ -27,6 +27,14 @@ fn independent_vectors() {
     );
     assert_eq!(proof, field("proof"));
     verify(d.keys.sign, &proof, &field("signature")).unwrap();
+    let challenge = std::array::from_fn(|i| i as u8);
+    let cursor = http::cursor_proof(P, c.id, id, challenge, 1, c.head).unwrap();
+    assert_eq!(cursor, field("cursor"));
+    verify(d.keys.sign, &cursor, &field("cursor_signature")).unwrap();
+    let changed = http::cursor_proof(P, c.id, id, challenge, 2, c.head).unwrap();
+    assert!(verify(d.keys.sign, &changed, &field("cursor_signature")).is_err());
+    assert!(http::cursor_proof(P, c.id, id, challenge, 0, c.head).is_err());
+    assert!(http::cursor_proof(P, c.id, id, challenge, 1, ZERO).is_err());
     let k = Kit::parse(P, f["kit"].as_str().unwrap()).unwrap();
     assert_eq!(k.keys().unwrap().sign.as_slice(), field("recovery_sign"));
     let aead = XChaCha20Poly1305::new((&*k.secret).into());
@@ -211,4 +219,175 @@ fn rfc8032_section_7_1_empty() {
     );
     verify(pk, b"", &sig).unwrap();
     assert!(verify(pk, b"x", &sig).is_err())
+}
+#[test]
+fn replay_requires_signed_continuity_and_pin() {
+    use crate::{
+        reconcile::Replay,
+        wire::http::{PAGE_SIZE, Page},
+    };
+    let f = fixture();
+    let genesis = f["genesis"].as_str().unwrap();
+    let c = Chain::read(P, &[decode(genesis).unwrap()], None).unwrap();
+    let device = *c.devices.keys().next().unwrap();
+    let sk = SigningKey::from_bytes(&std::array::from_fn(|i| i as u8 + 32));
+    let mut change = Event {
+        origin: P.into(),
+        op: "permissions".into(),
+        id: c.id,
+        prev: c.head,
+        revision: 2,
+        actor: device,
+        target: device,
+        keys: Keys::NONE,
+        rights: 1,
+        recovery: c.recovery,
+        generation: 1,
+    };
+    let r = change.sign(&sk);
+    let mut local = Local::fresh().unwrap();
+    local.id = c.id;
+    local.revision = 2;
+    local.head = hash(&r);
+    let page = |records: Vec<String>| Page {
+        records,
+        more: false,
+        token: None,
+    };
+    let mut old = Replay::new(&local).unwrap();
+    old.append(P, c.id, page(vec![genesis.into()])).unwrap();
+    assert!(matches!(old.finish(), Err(Conflict)));
+    change.rights = 7;
+    let fork = change.sign(&sk);
+    let mut old = Replay::new(&local).unwrap();
+    assert_eq!(
+        old.append(P, c.id, page(vec![genesis.into(), encode(&fork)])),
+        Err(Conflict)
+    );
+    let mut old = Replay::new(&local).unwrap();
+    old.append(P, c.id, page(vec![genesis.into(), encode(&r)]))
+        .unwrap();
+    let restored = old.finish().unwrap();
+    assert_eq!(restored.head, local.head);
+    let bytes = restored.checkpoint();
+    assert!(Chain::restore_local("https://other.example", &bytes).is_err());
+    assert!(Chain::restore_local(P, &bytes[..bytes.len() - 1]).is_err());
+    let restored = Chain::restore_local(P, &bytes).unwrap();
+    assert_eq!(restored.checkpoint(), bytes);
+    local.revision = 1;
+    local.head = c.head;
+    local.checkpoint = Some(c.clone());
+    local.pending = r.clone();
+    let mut race = Replay::new(&local).unwrap();
+    race.append(P, c.id, page(vec![encode(&fork)])).unwrap();
+    assert!(race.superseded);
+    let mut altered = r.clone();
+    altered[20] ^= 1;
+    for bad in [
+        page(vec![encode(&altered)]),
+        page(vec![genesis.into()]),
+        page(vec![encode(&r); PAGE_SIZE + 1]),
+        Page {
+            records: vec![encode(&r)],
+            more: true,
+            token: None,
+        },
+        Page {
+            records: vec![encode(&r)],
+            more: false,
+            token: Some(encode(&c.id)),
+        },
+        Page {
+            records: vec![],
+            more: true,
+            token: None,
+        },
+    ] {
+        assert!(Replay::new(&local).unwrap().append(P, c.id, bad).is_err())
+    }
+}
+
+#[test]
+fn portable_store_rejects_stale_writes_and_modified_rows() {
+    use crate::store::{SealedRow, SealedRows, Store};
+    use custos::{Id, KeyStore, SecretKey};
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct KeysForTest(Option<(Id, SecretKey)>);
+    impl KeyStore for KeysForTest {
+        fn store_new(&mut self, id: Id, key: &SecretKey) -> custos::Result<()> {
+            assert!(self.0.is_none());
+            self.0 = Some((id, SecretKey::from_bytes(key.expose())?));
+            Ok(())
+        }
+        fn load(&mut self, id: Id) -> custos::Result<SecretKey> {
+            let (stored, secret) = self.0.as_ref().unwrap();
+            assert!(id == *stored);
+            SecretKey::from_bytes(secret.expose())
+        }
+    }
+    #[derive(Default, Clone)]
+    struct Memory(Arc<Mutex<Option<SealedRow>>>);
+    impl SealedRows for Memory {
+        fn read(&mut self, _: Key) -> Result<Option<SealedRow>> {
+            Ok(self.0.lock().unwrap().as_ref().map(|row| SealedRow {
+                credential: row.credential,
+                version: row.version,
+                ciphertext: row.ciphertext.clone(),
+            }))
+        }
+        fn commit(&mut self, _: Key, row: &SealedRow) -> Result<()> {
+            let mut slot = self.0.lock().unwrap();
+            if slot.as_ref().map_or(0, |v| v.version + 1) != row.version {
+                return Err(Conflict);
+            }
+            *slot = Some(SealedRow {
+                credential: row.credential,
+                version: row.version,
+                ciphertext: row.ciphertext.clone(),
+            });
+            Ok(())
+        }
+    }
+    let db = Memory::default();
+    let mut keys = KeysForTest::default();
+    let mut open = || Store::with_backend(db.clone(), P, &mut keys).unwrap();
+    let mut a = open();
+    let mut b = open();
+    let mut l = Local::fresh().unwrap();
+    let genesis = decode(fixture()["genesis"].as_str().unwrap()).unwrap();
+    let chain = Chain::read(P, &[genesis], None).unwrap();
+    l.id = chain.id;
+    l.head = chain.head;
+    l.revision = 1;
+    l.checkpoint = Some(chain);
+    a.save_v1_fixture(&l).unwrap();
+    let old = open().load(P).unwrap().unwrap();
+    assert!(old.checkpoint.is_none());
+    assert_eq!(old.pin(), l.pin());
+    assert_eq!(old.keys(), l.keys());
+    let mut a = open();
+    a.save(&l).unwrap();
+    assert_eq!(b.save(&l), Err(Conflict));
+    assert_eq!(
+        open().load(P).unwrap().unwrap().checkpoint.unwrap().head,
+        l.head
+    );
+    assert!(open().load("https://other.example").is_err());
+    db.0.lock().unwrap().as_mut().unwrap().ciphertext[72] ^= 1;
+    assert!(matches!(open().load(P), Err(Storage)));
+}
+
+#[test]
+fn page_requires_explicit_token_and_unambiguous_fields() {
+    for body in [
+        r#"{"records":[],"more":false}"#,
+        r#"{"records":[],"more":false,"token":null,"more":true}"#,
+        r#"{"records":[],"more":false,"token":null,"extra":1}"#,
+    ] {
+        assert!(serde_json::from_str::<http::Page>(body).is_err());
+    }
+    assert!(
+        serde_json::from_str::<http::Page>(r#"{"records":[],"more":false,"token":null}"#).is_ok()
+    );
 }

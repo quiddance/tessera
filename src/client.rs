@@ -1,10 +1,12 @@
 use super::*;
+use crate::reconcile::Replay;
 use serde_json::Value;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 use store::Store;
 use tessera_wire::http::*;
 
-/// Trusted host transport. Production callers use Https. Keep responses and headers out of logs.
+/// Trusted host transport. Use HTTPS with verified TLS 1.3 and no redirects. Never log headers or bodies.
 pub trait Transport {
     fn post(
         &self,
@@ -14,19 +16,22 @@ pub trait Transport {
         b: Vec<u8>,
     ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send;
 }
+#[cfg(feature = "native")]
 pub struct Https(reqwest::Client);
+#[cfg(feature = "native")]
 impl Https {
     pub fn new() -> Result<Self> {
         let c = reqwest::Client::builder()
             .https_only(true)
             .min_tls_version(reqwest::tls::Version::TLS_1_3)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(15))
             .build()
             .map_err(|_| Offline)?;
         Ok(Self(c))
     }
 }
+#[cfg(feature = "native")]
 impl Transport for Https {
     async fn post(&self, p: &str, path: &str, h: Headers, b: Vec<u8>) -> Result<Vec<u8>> {
         let mut req = self.0.post(format!("{p}{path}")).body(b);
@@ -55,11 +60,30 @@ pub struct Client<T> {
     io: T,
     store: Store,
     local: Option<Local>,
-    session: Option<Zeroizing<Key>>,
+    session: Option<Session>,
     current: Option<Chain>,
 }
+struct Session {
+    token: Zeroizing<Key>,
+    started: Instant,
+}
+impl Session {
+    fn new(raw: &str, started: Instant) -> Result<Self> {
+        let token = Zeroizing::new(key(raw)?);
+        if *token == ZERO {
+            return Err(Invalid);
+        }
+        Ok(Self { token, started })
+    }
+    fn current(&self) -> bool {
+        self.started.elapsed() < Duration::from_secs(295)
+    }
+}
+
 #[derive(PartialEq, Debug)]
 pub enum State {
+    Closed,
+    RecoveryRequired,
     Empty,
     Pending,
     Locked,
@@ -85,7 +109,7 @@ pub enum ServiceResponse {
     HostedUrl(String),
 }
 impl<T: Transport> Client<T> {
-    pub fn open(origin: &str, io: T, store: Store) -> Result<Self> {
+    pub fn open(origin: &str, io: T, mut store: Store) -> Result<Self> {
         provider(origin)?;
         let local = store.load(origin)?;
         Ok(Self {
@@ -101,9 +125,22 @@ impl<T: Transport> Client<T> {
         match &self.local {
             None => State::Empty,
             Some(l) if !l.pending.is_empty() => State::Pending,
-            _ if self.session.is_some() => State::Connected,
+            Some(l) if l.checkpoint.as_ref().is_some_and(|c| c.devices.is_empty()) => State::Closed,
+            Some(l)
+                if l.checkpoint
+                    .as_ref()
+                    .is_some_and(|c| !c.devices.contains_key(&l.device)) =>
+            {
+                State::RecoveryRequired
+            }
+            _ if self.session.as_ref().is_some_and(Session::current) => State::Connected,
             _ => State::Locked,
         }
+    }
+    /// Discard the session and live view. Drop the client to release the local store.
+    pub fn lock(&mut self) {
+        self.session = None;
+        self.current = None;
     }
     pub fn membership(&self) -> Option<&Chain> {
         self.current.as_ref()
@@ -159,103 +196,215 @@ impl<T: Transport> Client<T> {
             )
             .await
     }
-    async fn prove(&self, purpose: &str, l: &Local, sk: &SigningKey, head: Key) -> Result<Reply> {
-        let challenge: Value =
+    async fn challenge(&self) -> Result<Key> {
+        let reply: Challenge =
             serde_json::from_slice(&self.post("/v1/challenge", b"{}".to_vec()).await?)
                 .map_err(|_| Invalid)?;
-        let nonce = key(challenge["challenge"].as_str().ok_or(Invalid)?)?;
-        let device = if purpose == "history" { ZERO } else { l.device };
-        let msg = proof(&self.p, purpose, l.id, device, nonce, head);
+        key(&reply.challenge)
+    }
+    async fn submit(&self, purpose: &str, l: &Local, sk: &SigningKey) -> Result<Vec<u8>> {
+        let nonce = self.challenge().await?;
+        let msg = proof(&self.p, purpose, l.id, l.device, nonce, hash(&l.pending));
         let body = Proof {
+            id: encode(&l.id),
+            device: encode(&l.device),
+            challenge: encode(&nonce),
+            signature: encode(&sk.sign(&msg).to_bytes()),
+            record: Some(encode(&l.pending)),
+        };
+        self.post(
+            &format!("/v1/{purpose}"),
+            serde_json::to_vec(&body).map_err(|_| Invalid)?,
+        )
+        .await
+    }
+    async fn page(
+        &self,
+        l: &Local,
+        signer: &SigningKey,
+        device: Key,
+        (after, head): (u64, Key),
+    ) -> Result<Page> {
+        let nonce = self.challenge().await?;
+        let msg = cursor_proof(&self.p, l.id, device, nonce, after, head)?;
+        let request = Cursor {
             id: encode(&l.id),
             device: encode(&device),
             challenge: encode(&nonce),
-            signature: encode(&sk.sign(&msg).to_bytes()),
-            record: matches!(purpose, "register" | "recover").then(|| encode(&l.pending)),
+            signature: encode(&signer.sign(&msg).to_bytes()),
+            after,
+            head: encode(&head),
         };
-        let r = self
+        let bytes = self
             .post(
-                &format!("/v1/{purpose}"),
-                serde_json::to_vec(&body).map_err(|_| Invalid)?,
+                "/v1/resolve",
+                serde_json::to_vec(&request).map_err(|_| Invalid)?,
             )
             .await?;
-        serde_json::from_slice(&r).map_err(|_| Invalid)
-    }
-    fn validate(&self, r: &Reply, l: &Local) -> Result<Chain> {
-        if r.records.len() > 256 {
+        if bytes.len() > 180_000 {
             return Err(Invalid);
         }
-        let records = r
-            .records
-            .iter()
-            .map(|v| decode(v))
-            .collect::<Result<Vec<_>>>()?;
-        let chain = Chain::read(&self.p, &records, l.pin())?;
-        if chain.id != l.id {
-            return Err(Conflict);
-        }
-        Ok(chain)
+        serde_json::from_slice(&bytes).map_err(|_| Invalid)
     }
-    fn accept(&mut self, r: Reply, expected: Key) -> Result<()> {
+    async fn history(&self, l: &Local, k: &Kit) -> Result<Chain> {
+        let sk = k.signing()?;
+        let mut replay = Replay::new(l)?;
+        let start = Instant::now();
+        loop {
+            if start.elapsed() >= Duration::from_secs(120) {
+                return Err(Offline);
+            }
+            let page = self.page(l, &sk, ZERO, replay.cursor()).await?;
+            if page.records.is_empty() && !page.more && page.token.is_none() {
+                return replay.finish();
+            }
+            let more = page.more;
+            replay.append(&self.p, l.id, page)?;
+            if !more {
+                return replay.finish();
+            }
+        }
+    }
+    fn install(&mut self, chain: Chain, session: Option<Session>) -> Result<()> {
         let l = self.local.as_ref().ok_or(Denied)?;
-        let c = self.validate(&r, l)?;
-        if c.head != expected || c.device(l.device, 0)?.keys != l.keys() {
+        if chain.id != l.id
+            || (!chain.devices.is_empty() && chain.device(l.device, 0)?.keys != l.keys())
+        {
             return Err(Conflict);
         }
-        let token = r.token.map(|v| key(&v)).transpose()?.map(Zeroizing::new);
-        let l = self.local.as_mut().ok_or(Denied)?;
-        let pending = std::mem::take(&mut l.pending);
-        let old = (l.head, l.revision);
-        l.head = c.head;
-        l.revision = c.revision;
-        if let Err(e) = self.store.save(l) {
-            l.pending = pending;
-            (l.head, l.revision) = old;
-            return Err(e);
+        if chain.revision != l.revision || !l.pending.is_empty() || l.checkpoint.is_none() {
+            let mut next = l.clone();
+            next.head = chain.head;
+            next.revision = chain.revision;
+            next.checkpoint = Some(chain.clone());
+            next.pending.clear();
+            self.store.save(&next)?;
+            self.local = Some(next);
         }
-        self.session = token;
-        self.current = Some(c);
+        self.session = session;
+        self.current = Some(chain);
         Ok(())
     }
-    /// Safe after a lost response. First check whether the pending head already committed.
-    pub async fn resume(&mut self) -> Result<()> {
-        let l = self.local.as_ref().ok_or(Denied)?;
-        if l.pending.is_empty() {
-            let r = self.prove("session", l, &l.signing(), l.head).await?;
-            return self.accept(r, l.head);
-        }
-        let head = hash(&l.pending);
-        let event = Event::inspect(&l.pending)?;
-        if event.op == "create" {
-            let r = self.prove("register", l, &l.signing(), head).await?;
-            return self.accept(r, head);
-        }
-        match self.prove("session", l, &l.signing(), head).await {
-            Ok(r) => return self.accept(r, head),
-            Err(Denied) => {}
-            Err(e) => return Err(e),
-        }
-        if event.op == "recover" {
-            return Err(Denied);
-        }
-        let r = self.prove("session", l, &l.signing(), l.head).await?;
-        if self.validate(&r, l)?.head != l.head {
+    fn check_ack(bytes: &[u8], pending: &[u8]) -> Result<()> {
+        let ack: Mutation = serde_json::from_slice(bytes).map_err(|_| Invalid)?;
+        if decode(&ack.record)? != pending {
             return Err(Conflict);
         }
-        self.session = Some(Zeroizing::new(key(&r.token.ok_or(Denied)?)?));
-        let b = serde_json::to_vec(&Mutation {
-            record: encode(&l.pending),
-        })
-        .map_err(|_| Invalid)?;
-        let r = self.signed("/v1/change", b).await?;
-        self.accept(serde_json::from_slice(&r).map_err(|_| Invalid)?, head)?;
-        let l = self.local.as_ref().ok_or(Denied)?;
-        let r = self.prove("session", l, &l.signing(), head).await?;
-        self.accept(r, head)
+        Ok(())
     }
-    async fn signed(&self, path: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+    /// On a lost close reply the only permissible proof is for the exact signed
+    /// tombstone. No server-provided state can close a device by itself.
+    async fn confirm_closed(&mut self) -> Result<()> {
         let l = self.local.as_ref().ok_or(Denied)?;
-        let token = **self.session.as_ref().ok_or(Denied)?;
+        let closed = l.checkpoint.as_ref().ok_or(Conflict)?.next(&l.pending)?;
+        if !closed.devices.is_empty() {
+            return Err(Conflict);
+        }
+        let page = self
+            .page(l, &l.signing(), l.device, (closed.revision, closed.head))
+            .await?;
+        if page.more || page.token.is_some() || !page.records.is_empty() {
+            return Err(Invalid);
+        }
+        self.install(closed, None)
+    }
+    /// Explicit refresh also reconciles lost mutation replies and stale pins.
+    /// A competing signed change is never silently rebased onto the new tip.
+    pub async fn resume(&mut self) -> Result<()> {
+        self.lock();
+        if matches!(self.state(), State::Closed | State::RecoveryRequired) {
+            return Err(Denied);
+        }
+        let l = self.local.as_ref().ok_or(Denied)?;
+        let pending = if l.pending.is_empty() {
+            None
+        } else {
+            Some(Event::inspect(&l.pending)?)
+        };
+        let op = pending.as_ref().map(|v| v.op.as_str());
+        let sk = l.signing();
+        if op == Some("create") {
+            let started = Instant::now();
+            match self.submit("register", l, &sk).await {
+                Ok(bytes) => {
+                    let r: Reply = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
+                    if r.records != [encode(&l.pending)] {
+                        return Err(Conflict);
+                    }
+                    let chain = Chain::read(&self.p, std::slice::from_ref(&l.pending), None)?;
+                    let session = Session::new(&r.token.ok_or(Invalid)?, started)?;
+                    return self.install(chain, Some(session));
+                }
+                Err(Denied) => {} // a previously committed registration may already have advanced
+                Err(e) => return Err(e),
+            }
+        }
+        let mut replay = Replay::new(l)?;
+        let mut attempted = None;
+        let start = Instant::now();
+        loop {
+            if start.elapsed() >= Duration::from_secs(120) {
+                return Err(Offline);
+            }
+            let started = Instant::now();
+            let page = match self.page(l, &sk, l.device, replay.cursor()).await {
+                Err(Denied) if op == Some("close") => return self.confirm_closed().await,
+                other => other?,
+            };
+            if !page.records.is_empty() {
+                replay.append(&self.p, l.id, page)?;
+                continue;
+            }
+            if page.more {
+                return Err(Invalid);
+            }
+            let session = Session::new(&page.token.ok_or(Invalid)?, started)?;
+            let superseded = replay.superseded;
+            let chain = replay.finish()?;
+            if chain.device(l.device, 0)?.keys != l.keys() {
+                return Err(Denied);
+            }
+            if superseded {
+                self.install(chain, Some(session))?;
+                return Err(Conflict);
+            }
+            if l.pending.is_empty() || chain.revision > l.revision {
+                return self.install(chain, Some(session));
+            }
+            if let Some(error) = attempted {
+                return Err(error);
+            }
+            if matches!(op, Some("create" | "recover")) {
+                return Err(Conflict);
+            }
+            // Pending record must still be valid at this exact verified head.
+            chain.next(&l.pending)?;
+            let b = serde_json::to_vec(&Mutation {
+                record: encode(&l.pending),
+            })
+            .map_err(|_| Invalid)?;
+            attempted = Some(match self.signed_with("/v1/commit", b, &session).await {
+                Ok(ack) => {
+                    Self::check_ack(&ack, &l.pending)?;
+                    if op == Some("close") {
+                        return self.confirm_closed().await;
+                    }
+                    Conflict
+                }
+                // A concurrent writer can invalidate the session after resolve.
+                // Check once for a signed successor without resubmitting.
+                Err(Denied) => Denied,
+                Err(e) => return Err(e),
+            });
+            replay = Replay::new(l)?;
+        }
+    }
+    async fn signed_with(&self, path: &str, body: Vec<u8>, session: &Session) -> Result<Vec<u8>> {
+        let l = self.local.as_ref().ok_or(Denied)?;
+        if !session.current() {
+            return Err(Denied);
+        }
+        let token = *session.token;
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Invalid)?
@@ -270,7 +419,10 @@ impl<T: Transport> Client<T> {
         .sign(&l.signing(), time)?;
         self.io.post(&self.p, path, headers, body).await
     }
-    pub async fn service(&self, request: ServiceRequest) -> Result<ServiceResponse> {
+    pub async fn service(&mut self, request: ServiceRequest) -> Result<ServiceResponse> {
+        if self.session.as_ref().is_some_and(|s| !s.current()) {
+            self.resume().await?
+        }
         if self.state() != State::Connected {
             return Err(Denied);
         }
@@ -279,8 +431,14 @@ impl<T: Transport> Client<T> {
             ServiceRequest::Portal => ("/v1/portal", "https://billing.stripe.com/"),
             ServiceRequest::Entitlements => ("/v1/entitlements", ""),
         };
-        let v: Value = serde_json::from_slice(&self.signed(path, b"{}".to_vec()).await?)
-            .map_err(|_| Invalid)?;
+        let result = self
+            .signed_with(path, b"{}".to_vec(), self.session.as_ref().ok_or(Denied)?)
+            .await;
+        if matches!(result, Err(Denied)) {
+            self.session = None;
+            self.current = None;
+        }
+        let v: Value = serde_json::from_slice(&result?).map_err(|_| Invalid)?;
         if host.is_empty() {
             return Ok(ServiceResponse::Entitlement {
                 capability: v["capability"].as_str().ok_or(Invalid)?.to_string(),
@@ -294,6 +452,9 @@ impl<T: Transport> Client<T> {
         Ok(ServiceResponse::HostedUrl(url.to_owned()))
     }
     pub fn replacement(&self) -> Result<Kit> {
+        if self.state() != State::Connected {
+            return Err(Denied);
+        }
         let c = self.current.as_ref().ok_or(Denied)?;
         c.device(self.device().ok_or(Denied)?, 1)?;
         Ok(Kit {
@@ -312,17 +473,33 @@ impl<T: Transport> Client<T> {
         {
             return Err(Conflict);
         }
-        self.change("rotate", ZERO, k.keys()?, k.generation).await
+        self.change("rotate", ZERO, 0, k.keys()?, k.generation)
+            .await
     }
     pub async fn revoke(&mut self, target: Key) -> Result<()> {
         let c = self.current.as_ref().ok_or(Denied)?;
-        self.change("revoke", target, c.recovery, c.generation)
+        self.change("revoke", target, 0, c.recovery, c.generation)
+            .await
+    }
+    pub async fn set_permissions(&mut self, target: Key, rights: u8) -> Result<()> {
+        let c = self.current.as_ref().ok_or(Denied)?;
+        self.change("permissions", target, rights, c.recovery, c.generation)
+            .await
+    }
+    /// User must confirm the exact identity. Does not remove payment records.
+    pub async fn close_identity(&mut self, confirmed_id: Key) -> Result<()> {
+        let c = self.current.as_ref().ok_or(Denied)?;
+        if confirmed_id != c.id {
+            return Err(Conflict);
+        }
+        self.change("close", ZERO, 0, c.recovery, c.generation)
             .await
     }
     async fn change(
         &mut self,
         op: &str,
         target: Key,
+        rights: u8,
         recovery: Keys,
         generation: u64,
     ) -> Result<()> {
@@ -340,7 +517,7 @@ impl<T: Transport> Client<T> {
             actor: l.device,
             target,
             keys: Keys::NONE,
-            rights: 0,
+            rights,
             recovery,
             generation,
         }
@@ -358,21 +535,51 @@ impl<T: Transport> Client<T> {
         if k.origin != self.p {
             return Err(Denied);
         }
-        if let Some(l) = self.local.as_ref() {
-            if l.id != k.id || l.pending.is_empty() || Event::inspect(&l.pending)?.op != "recover" {
+        if self.local.as_ref().is_some_and(|l| l.id != k.id) {
+            return Err(Conflict);
+        }
+        let retry = match self.state() {
+            State::Empty | State::RecoveryRequired => false,
+            State::Pending
+                if Event::inspect(&self.local.as_ref().ok_or(Conflict)?.pending)?.op
+                    == "recover" =>
+            {
+                match self.resume().await {
+                    Err(Denied) => true,
+                    result => return result,
+                }
+            }
+            _ => return Err(Conflict),
+        };
+        let mut l = match &self.local {
+            Some(old) => old.clone(),
+            None => Local::fresh()?,
+        };
+        l.id = k.id;
+        let c = self.history(&l, k).await?;
+        if c.devices.is_empty() || c.recovery != k.keys()? || c.generation != k.generation {
+            return Err(Denied);
+        }
+        if retry {
+            if c.revision > l.revision {
+                // A lost reply, or another writer won. Never rebase a takeover.
+                // If our new key is active, require fresh device proof on retry.
+                if c.devices.contains_key(&l.device) {
+                    return self.resume().await;
+                }
+                l.head = c.head;
+                l.revision = c.revision;
+                l.checkpoint = Some(c);
+                l.pending.clear();
+                self.store.save(&l)?;
+                self.local = Some(l);
                 return Err(Conflict);
             }
-            match self.resume().await {
-                Err(Denied) => {}
-                result => return result,
-            }
+            c.next(&l.pending)?;
         } else {
-            let mut l = Local::fresh()?;
-            l.id = k.id;
-            let r = self.prove("history", &l, &k.signing()?, ZERO).await?;
-            let c = self.validate(&r, &l)?;
-            if c.recovery != k.keys()? || c.generation != k.generation {
-                return Err(Denied);
+            if self.local.is_some() {
+                l = Local::fresh()?;
+                l.id = k.id;
             }
             l.revision = c.revision;
             l.head = c.head;
@@ -391,12 +598,13 @@ impl<T: Transport> Client<T> {
             }
             .sign(&k.signing()?);
             c.next(&l.pending)?;
+            l.checkpoint = Some(c);
             self.store.save(&l)?;
             self.local = Some(l)
         }
         let l = self.local.as_ref().ok_or(Denied)?;
-        let head = hash(&l.pending);
-        let r = self.prove("recover", l, &k.signing()?, head).await?;
-        self.accept(r, head)
+        let ack = self.submit("takeover", l, &k.signing()?).await?;
+        Self::check_ack(&ack, &l.pending)?;
+        self.resume().await
     }
 }

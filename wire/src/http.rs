@@ -7,12 +7,14 @@ pub struct Proof {
     pub device: String,
     pub challenge: String,
     pub signature: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub record: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
     pub records: Vec<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub token: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
@@ -105,4 +107,59 @@ impl Request<'_> {
         verify(pk, s.as_bytes(), &STANDARD.decode(sig).map_err(|_| Denied)?)?;
         Ok(nonce)
     }
+}
+
+pub const PAGE_SIZE: usize = 64;
+pub const LEGACY_LIMIT: usize = 256;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Challenge {
+    pub challenge: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    pub id: String,
+    pub device: String,
+    pub challenge: String,
+    pub signature: String,
+    pub after: u64,
+    pub head: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Page {
+    pub records: Vec<String>,
+    pub more: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub token: Option<String>,
+}
+pub fn cursor_proof(
+    origin: &str,
+    id: Key,
+    device: Key,
+    challenge: Key,
+    after: u64,
+    head: Key,
+) -> Result<Vec<u8>> {
+    if after > i64::MAX as u64 || (after == 0) != (head == ZERO) {
+        return Err(Invalid);
+    }
+    let mut e = Encoder::new(Vec::new());
+    e.array(2)
+        .unwrap()
+        .u64(after)
+        .unwrap()
+        .bytes(&head)
+        .unwrap();
+    Ok(proof(
+        origin,
+        "resolve",
+        id,
+        device,
+        challenge,
+        hash(&e.into_writer()),
+    ))
 }
