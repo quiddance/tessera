@@ -21,11 +21,23 @@ enum TesseraPairNoticeV1 {
    All inputs copied. Use regular job status, poll, cancel and release. */
 TesseraJob *tessera_pair_v1(uint32_t mode, const char *database, const char *scheme,
     const uint8_t *input, size_t length);
+/* Both peers must opt in. Additional borrowed UTF-8 C strings are display
+   metadata shared with the other device (96/80/24 bytes maximum).
+   Notice 7 replaces 5 with JSON {id,info:{name,model,platform}}.
+   Reply to 7 with the exact id bytes only, after explicit approval.
+   Refresh may include the optional info object on paired devices. */
+#define TESSERA_APPROVE_NAMED_DEVICE 7
+/* Notice 8 has no payload. Show a code error and request fresh input on
+   this same job before its original expiry. Reply once with kind 4. */
+#define TESSERA_INVALID_PAIRING_CODE 8
+TesseraJob *tessera_pair_v2(uint32_t mode, const char *database, const char *scheme,
+    const uint8_t *input, size_t length, const char *name, const char *model,
+    const char *platform);
 /* Poll while running. Returns 0 when empty, -1 invalid, positive notice kind.
    Provide 512 bytes. Output is not NUL terminated. Clear after use. Keep QR
    and digits off the clipboard, out of links, files, analytics and logs. */
 int32_t tessera_pair_notice_v1(TesseraJob *job, uint8_t output[512], size_t *length);
-/* Reply once only to 4 (eight ASCII digits) or 5 (exact displayed device ID
+/* Reply once only to 4 (eight ASCII digits), 5 or 7 (exact displayed device ID
    after explicit user approval of service-only rights). Cancel on dismissal.
    Zero on acceptance. Refresh after a paired result or uncertain commit. */
 int32_t tessera_pair_reply_v1(TesseraJob *job, uint32_t kind, const uint8_t *data, size_t length);
@@ -34,7 +46,11 @@ int32_t tessera_pair_reply_v1(TesseraJob *job, uint32_t kind, const uint8_t *dat
    Pass an empty kit path for commands without a file. Null means refused. */
 TesseraJob *tessera_start_v1(uint32_t command, const char *database, const char *kit);
 /* V2 adds 0 for read-only local presence without keys or network. Use an
-   empty kit path. Explicit refresh (3) can resume pending work. See README
+   empty kit path. Explicit refresh (3) can resume pending work. Command 7
+   verifies a saved account online but never submits pending work. Commands
+   8 and 9 start quarterly and annual checkout. Command 5 selects monthly.
+   Command 10 requests public pricing without storage or identity. Pass two
+   empty paths. Returns a JSON array of months, currency and amount. See README
    for status and device fields. Use the same v1 poll and release functions. */
 TesseraJob *tessera_start_v2(uint32_t command, const char *database, const char *kit);
 /* Explicit online verification only. Use the real provider database path even

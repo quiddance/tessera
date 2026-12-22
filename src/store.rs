@@ -56,6 +56,21 @@ fn storage_namespace(origin: &str) -> Key {
     hash(format!("QUiDDANCE-V1/storage/{origin}").as_bytes())
 }
 
+// Host directories can have aliases (for example /var on macOS). Resolve
+// their parent consistently on creation and reopen. Never follow the leaf.
+#[cfg(feature = "native")]
+fn database_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    if !path.is_absolute() || path.is_symlink() {
+        return Err(Storage);
+    }
+    Ok(path
+        .parent()
+        .ok_or(Storage)?
+        .canonicalize()
+        .map_err(|_| Storage)?
+        .join(path.file_name().ok_or(Storage)?))
+}
+
 impl Store {
     /// Local presentation hint only. Does not open the keystore or authorize any operation.
     #[cfg(feature = "native")]
@@ -71,7 +86,7 @@ impl Store {
             _ => return Err(Storage),
         }
         let db = Connection::open_with_flags(
-            path,
+            database_path(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| Storage)?;
@@ -92,15 +107,7 @@ impl Store {
 
     #[cfg(feature = "native")]
     pub fn open(path: &std::path::Path, origin: &str, keys: &mut impl KeyStore) -> Result<Self> {
-        if !path.is_absolute() || path.is_symlink() {
-            return Err(Storage);
-        }
-        let path = path
-            .parent()
-            .ok_or(Storage)?
-            .canonicalize()
-            .map_err(|_| Storage)?
-            .join(path.file_name().ok_or(Storage)?);
+        let path = database_path(path)?;
         Self::init(
             Connection::open_with_flags(
                 path,
@@ -136,7 +143,7 @@ impl Store {
             return Err(Storage);
         }
         let db = Connection::open_with_flags(
-            path,
+            database_path(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| Storage)?;
@@ -153,7 +160,7 @@ impl Store {
             return Err(Storage);
         }
         let db = Connection::open_with_flags(
-            path,
+            database_path(path)?,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| Storage)?;
@@ -243,12 +250,16 @@ impl Store {
         );
         let mut d = Decoder::new(&clear[..]);
         let format = (d.array()?, d.u8()?);
-        if !matches!(format, (Some(8), 1) | (Some(9), 2) | (Some(10), 3)) {
+        if !matches!(
+            format,
+            (Some(8), 1) | (Some(9), 2) | (Some(10), 3) | (Some(11), 4)
+        ) {
             return Err(Storage);
         }
         let mut local = Local {
             checkpoint: None,
             device_name: Zeroizing::new(String::new()),
+            peers: Default::default(),
             device: bytes(&mut d)?,
             sign: Zeroizing::new(bytes(&mut d)?),
             kem: Zeroizing::new(bytes(&mut d)?),
@@ -267,12 +278,34 @@ impl Store {
                 local.checkpoint = Some(c);
             }
         }
-        if format.1 == 3 {
+        if format.1 >= 3 {
             let name = d.str()?;
-            if name.is_empty() || !valid_device_name(name) {
+            if (name.is_empty() && format.1 == 3) || !valid_device_name(name) {
                 return Err(Storage);
             }
             local.device_name = Zeroizing::new(name.to_owned());
+        }
+        if format.1 == 4 {
+            let chain = local.checkpoint.as_ref().ok_or(Storage)?;
+            let count = d.array()?.ok_or(Storage)?;
+            if count == 0
+                || count >= chain.devices.len() as u64
+                || !chain.devices.contains_key(&local.device)
+            {
+                return Err(Storage);
+            }
+            for _ in 0..count {
+                if d.array()? != Some(2) {
+                    return Err(Storage);
+                }
+                let id = bytes(&mut d)?;
+                if id == local.device
+                    || !chain.devices.contains_key(&id)
+                    || local.peers.insert(id, DeviceInfo::read(&mut d)?).is_some()
+                {
+                    return Err(Storage);
+                }
+            }
         }
         if d.position() != clear.len() {
             return Err(Storage);
@@ -319,30 +352,53 @@ impl Store {
         }
         let mut e = Encoder::new(Vec::with_capacity(4096 + checkpoint.len()));
         let named = !l.device_name.is_empty();
-        e.array(if named { 10 } else { 9 })
-            .unwrap()
-            .u8(if named { 3 } else { 2 })
-            .unwrap()
-            .bytes(&l.device)
-            .unwrap()
-            .bytes(l.sign.as_ref())
-            .unwrap()
-            .bytes(l.kem.as_ref())
-            .unwrap()
-            .bytes(&l.id)
-            .unwrap()
-            .u64(l.revision)
-            .unwrap()
-            .bytes(&l.head)
-            .unwrap()
-            .bytes(&l.pending)
-            .unwrap()
-            .bytes(&checkpoint)
-            .unwrap();
-        if named {
+        let extended = !l.peers.is_empty();
+        e.array(if extended {
+            11
+        } else if named {
+            10
+        } else {
+            9
+        })
+        .unwrap()
+        .u8(if extended {
+            4
+        } else if named {
+            3
+        } else {
+            2
+        })
+        .unwrap()
+        .bytes(&l.device)
+        .unwrap()
+        .bytes(l.sign.as_ref())
+        .unwrap()
+        .bytes(l.kem.as_ref())
+        .unwrap()
+        .bytes(&l.id)
+        .unwrap()
+        .u64(l.revision)
+        .unwrap()
+        .bytes(&l.head)
+        .unwrap()
+        .bytes(&l.pending)
+        .unwrap()
+        .bytes(&checkpoint)
+        .unwrap();
+        if named || extended {
             e.str(&l.device_name).unwrap();
         }
+        if extended {
+            e.array(l.peers.len() as u64).unwrap();
+            for (key, info) in &l.peers {
+                e.array(2).unwrap().bytes(key).unwrap();
+                info.write(&mut e);
+            }
+        }
         let clear = Zeroizing::new(e.into_writer());
+        if clear.len() > MAX_SEALED - 72 {
+            return Err(Storage);
+        }
         self.seal(&clear)
     }
     fn seal(&mut self, clear: &[u8]) -> Result<()> {
@@ -468,3 +524,32 @@ fn local_presence_is_read_only_and_provider_scoped() {
     all(tessera_platform, any(target_os = "ios", target_os = "android"))
 ))]
 pub mod desktop;
+
+#[cfg(all(test, unix, feature = "native", tessera_platform))]
+#[test]
+fn reopened_database_accepts_parent_alias_but_rejects_linked_leaf() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(encode(&random().unwrap()));
+    std::fs::create_dir(&dir).unwrap();
+    let origin = "https://identity.example";
+    let db = dir.join("identity.sqlite");
+    let parent = dir.join("alias");
+    let leaf = dir.join("leaf");
+    symlink(&dir, &parent).unwrap();
+    symlink(&db, &leaf).unwrap();
+    let aliased = parent.join("identity.sqlite");
+    let connection = Connection::open(&db).unwrap();
+    connection.execute_batch("CREATE TABLE secret(namespace BLOB PRIMARY KEY, credential BLOB, version INTEGER, ciphertext BLOB)").unwrap();
+    drop(connection);
+    assert_eq!(database_path(&aliased).unwrap(), db);
+    assert_eq!(Store::has_saved_identity(&aliased, origin), Ok(false));
+    assert_eq!(Store::has_saved_identity(&leaf, origin), Err(Storage));
+    assert_eq!(database_path(&leaf), Err(Storage));
+    std::fs::remove_file(leaf).unwrap();
+    std::fs::remove_file(parent).unwrap();
+    std::fs::remove_file(db).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

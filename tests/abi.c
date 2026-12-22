@@ -58,6 +58,8 @@ int main(int argc, char **argv) {
     tessera_release_v1(NULL);
     assert(tessera_start_v1(0, "", "") == NULL);
     assert(tessera_start_v2(7, "", "") == NULL);
+    assert(tessera_start_v1(7, "", "") == NULL);
+    assert(tessera_start_v2(8, "", "") == NULL);
     /* An explicit directory must be empty, private and disposable. The
        extended check provisions a synthetic key and leaves it for the runner. */
     const char *dir = argc == 2 ? argv[1] : NULL;
@@ -78,6 +80,10 @@ int main(int argc, char **argv) {
     int n = await_job(job, output);
     const char expected[] = "{\"state\":\"empty\"}";
     assert(n == sizeof(expected) - 1 && memcmp(output, expected, n) == 0);
+    assert(!tessera_start_v2(7, path, "unexpected"));
+    n = await_job(tessera_start_v2(7, path, ""), output);
+    assert(n == sizeof(expected) - 1 && memcmp(output, expected, n) == 0);
+    assert(access(path, F_OK) != 0);
     const char *device = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE";
     assert(!tessera_rename_device_v1(NULL, device, 1, "", "Desk"));
     assert(!tessera_rename_device_v1(path, "bad", 1, "", "Desk"));

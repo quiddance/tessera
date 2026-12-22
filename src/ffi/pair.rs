@@ -39,10 +39,18 @@ impl Bridge {
     }
 }
 impl Interaction for Bridge {
+    async fn review(&mut self, device: Key, info: &DeviceInfo) -> Result<Answer> {
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&serde_json::json!({"id":encode(&device),"info":info.json()}))
+                .map_err(|_| Invalid)?,
+        );
+        self.ask(7, &payload).await
+    }
     async fn respond(&mut self, prompt: Prompt<'_>) -> Result<Answer> {
         match prompt {
             Prompt::Wait => tokio::time::sleep(Duration::from_millis(900)).await,
             Prompt::Enter => return self.ask(4, b"").await,
+            Prompt::InvalidCode => return self.ask(8, b"").await,
             Prompt::Display(n) => self.send(3, n.as_bytes(), None)?,
             Prompt::Approve { device, rights: 4 } => {
                 return self.ask(5, encode(&device).as_bytes()).await;
@@ -53,7 +61,14 @@ impl Interaction for Bridge {
         Ok(Answer::Continue)
     }
 }
-async fn run(mode: u32, db: &str, scheme: &str, input: &[u8], mut bridge: Bridge) -> Result<Bytes> {
+async fn run(
+    mode: u32,
+    db: &str,
+    scheme: &str,
+    input: &[u8],
+    info: Option<DeviceInfo>,
+    mut bridge: Bridge,
+) -> Result<Bytes> {
     let p = ORIGIN.ok_or(Unsupported)?;
     client::reservations::preflight(p, scheme, mode, input)?;
     operation::stage(Stage::Storage);
@@ -72,7 +87,7 @@ async fn run(mode: u32, db: &str, scheme: &str, input: &[u8], mut bridge: Bridge
             Mode::Mobile
         })?;
         let limit = host.remaining();
-        let head = tokio::time::timeout(limit, async {
+        let result = tokio::time::timeout(limit, async {
             host.refresh().await?;
             if mode == 1 {
                 bridge.send(1, host.desktop_link(scheme)?.as_bytes(), None)?
@@ -85,14 +100,11 @@ async fn run(mode: u32, db: &str, scheme: &str, input: &[u8], mut bridge: Bridge
                     break;
                 }
             }
-            host.enroll(&mut bridge).await
+            host.complete(&mut bridge, info.as_ref()).await
         })
         .await
         .map_err(|_| Denied)??;
-        client.resume().await?;
-        if client.membership().ok_or(Denied)?.head != head {
-            return Err(Conflict);
-        }
+        client.confirm_peer(result).await?;
     } else {
         let mut guest = if mode == 3 {
             client.join_desktop(scheme, std::str::from_utf8(input).map_err(|_| Invalid)?)?
@@ -102,7 +114,10 @@ async fn run(mode: u32, db: &str, scheme: &str, input: &[u8], mut bridge: Bridge
         let limit = guest.remaining();
         let enrollment = tokio::time::timeout(limit, async {
             guest.submit().await?;
-            guest.authenticate(&mut bridge).await
+            match &info {
+                Some(info) => guest.authenticate_with_info(&mut bridge, info).await,
+                None => guest.authenticate(&mut bridge).await,
+            }
         })
         .await
         .map_err(|_| Denied)??;
@@ -119,6 +134,51 @@ pub unsafe extern "C" fn tessera_pair_v1(
     scheme: *const c_char,
     input: *const u8,
     len: usize,
+) -> *mut TesseraJob {
+    // SAFETY: same borrowed input contract as start.
+    unsafe { start(mode, db, scheme, input, len, None) }
+}
+
+/// # Safety
+/// As v1 with three additional borrowed, NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tessera_pair_v2(
+    mode: u32,
+    db: *const c_char,
+    scheme: *const c_char,
+    input: *const u8,
+    len: usize,
+    name: *const c_char,
+    model: *const c_char,
+    platform: *const c_char,
+) -> *mut TesseraJob {
+    if name.is_null() || model.is_null() || platform.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: caller supplies valid strings through this call.
+    let (Ok(name), Ok(model), Ok(platform)) = (unsafe {
+        (
+            CStr::from_ptr(name).to_str(),
+            CStr::from_ptr(model).to_str(),
+            CStr::from_ptr(platform).to_str(),
+        )
+    }) else {
+        return ptr::null_mut();
+    };
+    let Ok(info) = DeviceInfo::new(name, model, platform) else {
+        return ptr::null_mut();
+    };
+    // SAFETY: same borrowed input contract as v1.
+    unsafe { start(mode, db, scheme, input, len, Some(info)) }
+}
+
+unsafe fn start(
+    mode: u32,
+    db: *const c_char,
+    scheme: *const c_char,
+    input: *const u8,
+    len: usize,
+    info: Option<DeviceInfo>,
 ) -> *mut TesseraJob {
     if tessera_capabilities_v1() == 0
         || db.is_null()
@@ -146,7 +206,8 @@ pub unsafe extern "C" fn tessera_pair_v1(
         unsafe { std::slice::from_raw_parts(input, len) }.to_vec()
     });
     let (tx, notices) = mpsc::channel();
-    let job = spawn_job(move || async move { run(mode, &db, &scheme, &data, Bridge(tx)).await });
+    let job =
+        spawn_job(move || async move { run(mode, &db, &scheme, &data, info, Bridge(tx)).await });
     // SAFETY: handle has not yet been returned to the caller.
     if let Some(job) = unsafe { job.as_mut() } {
         job.pairing = Some(Port {
@@ -191,7 +252,10 @@ pub unsafe extern "C" fn tessera_pair_notice_v1(
         ptr::copy_nonoverlapping(n.data.as_ptr(), out, n.data.len());
         len.write(n.data.len());
     }
-    port.pending = n.reply.map(|reply| (n.kind, reply));
+    // Both entry notices expect the same code reply.
+    port.pending = n
+        .reply
+        .map(|reply| (if n.kind == 8 { 4 } else { n.kind }, reply));
     n.kind as i32
 }
 /// # Safety
@@ -225,11 +289,113 @@ pub unsafe extern "C" fn tessera_pair_reply_v1(
         4 if s.len() == 8 && raw.iter().all(u8::is_ascii_digit) => {
             Answer::Code(Zeroizing::new(s.to_owned()))
         }
-        5 => match key(s) {
+        5 | 7 => match key(s) {
             Ok(id) => Answer::Approve(id),
             Err(_) => return -1,
         },
         _ => return -1,
     };
     if reply.send(answer).is_ok() { 0 } else { -1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_code_requests_another_entry_on_the_same_job() {
+        let (tx, notices) = mpsc::channel();
+        let job = spawn_job(move || async move {
+            let mut bridge = Bridge(tx);
+            for prompt in [Prompt::Enter, Prompt::InvalidCode] {
+                let Answer::Code(code) = bridge.respond(prompt).await? else {
+                    return Err(Denied);
+                };
+                if code.as_str() != "00012345" {
+                    return Err(Denied);
+                }
+            }
+            status("paired")
+        });
+        assert!(!job.is_null());
+        // SAFETY: this test owns the job, output buffer and both input slices.
+        unsafe {
+            (*job).pairing = Some(Port {
+                notices,
+                pending: None,
+            });
+            let mut bytes = [0; 512];
+            for expected in [4, 8] {
+                let mut len = 1;
+                let mut kind = 0;
+                for _ in 0..500 {
+                    kind = tessera_pair_notice_v1(job, bytes.as_mut_ptr(), &mut len);
+                    if kind != 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!((kind, len), (expected, 0));
+                assert_eq!(tessera_pair_reply_v1(job, 4, b"00012345".as_ptr(), 8), 0);
+                assert_eq!(tessera_pair_reply_v1(job, 4, b"00012345".as_ptr(), 8), -1);
+            }
+            tessera_release_v1(job);
+        }
+    }
+
+    #[test]
+    fn named_notice_fits_native_buffer_and_replies_with_id_only() {
+        let (tx, notices) = mpsc::channel();
+        let id = [3u8; 32];
+        let job = spawn_job(move || async move {
+            // JSON escaping doubles each byte of this worst-case valid name.
+            let info = DeviceInfo::new(&"\"".repeat(96), &"\\".repeat(80), &"\"".repeat(24))?;
+            match Bridge(tx).review(id, &info).await? {
+                Answer::Approve(actual) if actual == id => status("paired"),
+                _ => Err(Denied),
+            }
+        });
+        assert!(!job.is_null());
+        // SAFETY: this test exclusively owns the handle and all buffers for its lifetime.
+        unsafe {
+            (*job).pairing = Some(Port {
+                notices,
+                pending: None,
+            });
+            let mut bytes = [0u8; 512];
+            let mut len = 0;
+            let mut kind = 0;
+            for _ in 0..500 {
+                kind = tessera_pair_notice_v1(job, bytes.as_mut_ptr(), &mut len);
+                if kind != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(kind, 7);
+            let value: serde_json::Value = serde_json::from_slice(&bytes[..len]).unwrap();
+            let target = value["id"].as_str().unwrap();
+            assert_eq!(target, encode(&id));
+            assert_eq!(value["info"]["model"], "\\".repeat(80));
+            assert_eq!(
+                tessera_pair_reply_v1(job, 7, target.as_ptr(), target.len()),
+                0
+            );
+            assert_eq!(
+                tessera_pair_reply_v1(job, 7, target.as_ptr(), target.len()),
+                -1
+            );
+            let mut result = 0;
+            for _ in 0..500 {
+                result = tessera_poll_v1(job, bytes.as_mut_ptr(), bytes.len());
+                if result != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            tessera_release_v1(job);
+            assert!(result > 0);
+            assert_eq!(&bytes[..result as usize], br#"{"state":"paired"}"#);
+        }
+    }
 }

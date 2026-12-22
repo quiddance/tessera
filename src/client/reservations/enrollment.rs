@@ -17,6 +17,7 @@ pub enum Prompt<'a> {
     Wait,
     Display(&'a str),
     Enter,
+    InvalidCode,
     Approve { device: Key, rights: u8 },
     AwaitApproval,
 }
@@ -26,6 +27,13 @@ pub enum Answer {
     Approve(Key),
 }
 pub trait Interaction {
+    /// Self-reported peer details. Approval must still return the exact device ID.
+    fn review(&mut self, device: Key, _info: &DeviceInfo) -> impl Future<Output = Result<Answer>> {
+        self.respond(Prompt::Approve {
+            device,
+            rights: ACCESS,
+        })
+    }
     fn respond(&mut self, prompt: Prompt<'_>) -> impl Future<Output = Result<Answer>>;
 }
 
@@ -41,14 +49,14 @@ fn identity(role: &str, ctx: &[u8]) -> Vec<u8> {
     e.into_writer()
 }
 impl Profile {
-    fn new(p: &str, t: Ticket, a: Peer, b: Peer, secret: &[u8]) -> Result<Self> {
+    fn new(p: &str, t: Ticket, a: Peer, b: Peer, secret: &[u8], round: u8) -> Result<Self> {
         let mode = match secret.len() {
             8 if secret.iter().all(u8::is_ascii_digit) => "desktop",
-            32 if secret != ZERO => "qr",
+            32 if round == 0 && secret != ZERO => "qr",
             _ => return Err(Invalid),
         };
         let mut e = Encoder::new(Vec::new());
-        e.array(14)
+        e.array(if round == 0 { 14 } else { 15 })
             .unwrap()
             .u8(1)
             .unwrap()
@@ -73,6 +81,9 @@ impl Profile {
                 .unwrap();
         }
         e.u8(ACCESS).unwrap();
+        if round != 0 {
+            e.u8(round).unwrap();
+        }
         let ctx = e.into_writer();
         let context = hash(&ctx);
         let mut wide = Zeroizing::new([0u8; 64]);
@@ -166,10 +177,62 @@ impl Channel {
     }
 }
 
+// A fixed-size, authenticated extension of the existing receipt exchange.
+// The reverse direction has a separate key. Neither field length nor cleartext
+// crosses the relay. The legacy proof is only accepted on the legacy path.
+impl Channel {
+    fn applicant_channel(&self) -> Result<Self> {
+        let mut key = Zeroizing::new(ZERO);
+        Hkdf::<Sha256>::new(Some(&self.binding), self.key.as_ref())
+            .expand(b"QUiDDANCE-V1/pair/applicant-info/v1", key.as_mut())
+            .map_err(|_| Invalid)?;
+        Ok(Self {
+            key,
+            binding: self.binding,
+        })
+    }
+    fn with_info(&self, payload: &[u8], info: &DeviceInfo) -> Result<Vec<u8>> {
+        if payload.len() + PROFILE_BYTES > 2048 {
+            return Err(Invalid);
+        }
+        let mut e = Encoder::new(Vec::with_capacity(payload.len() + PROFILE_BYTES));
+        e.writer_mut().extend_from_slice(payload);
+        info.write(&mut e);
+        let mut data = Zeroizing::new(e.into_writer());
+        data.resize(payload.len() + PROFILE_BYTES, 0);
+        self.seal(&data)
+    }
+    fn split_info(&self, sealed: &[u8]) -> Result<(Zeroizing<Vec<u8>>, DeviceInfo)> {
+        let mut data = Zeroizing::new(self.open(sealed)?);
+        let n = data.len().checked_sub(PROFILE_BYTES).ok_or(Invalid)?;
+        let mut d = Decoder::new(&data[n..]);
+        let info = DeviceInfo::read(&mut d)?;
+        let mut canonical = Encoder::new(Vec::with_capacity(PROFILE_BYTES));
+        info.write(&mut canonical);
+        let mut expected = Zeroizing::new(canonical.into_writer());
+        expected.resize(PROFILE_BYTES, 0);
+        if &data[n..] != expected.as_slice() {
+            return Err(Invalid);
+        }
+        data[n..].fill(0);
+        data.truncate(n);
+        Ok((data, info))
+    }
+}
+
+/// A verified enrollment acknowledgment. The owner must refresh before caching any labels.
+pub struct PeerReceipt {
+    head: Key,
+    owner: Key,
+    peer: Key,
+    info: Option<DeviceInfo>,
+}
+
 struct Mailbox<'a, T> {
     client: &'a Client<T>,
     attempt: &'a mut Attempt,
     owner: bool,
+    round: u8,
 }
 impl<T: Transport> Mailbox<'_, T> {
     async fn frame(
@@ -181,6 +244,7 @@ impl<T: Transport> Mailbox<'_, T> {
         self.attempt.alive()?;
         let t = self.attempt.ticket;
         let body = serde_json::to_vec(&Frame {
+            round: self.round,
             step,
             session: encode(&t.session),
             expires: t.expires,
@@ -233,18 +297,36 @@ fn reject_malformed_inputs_before_opening_storage() {
 
 impl<T: Transport> Reservation<'_, T> {
     /// Returns the signed event hash. Refresh the initiating client to confirm inclusion.
-    pub async fn enroll(mut self, ui: &mut impl Interaction) -> Result<Key> {
+    pub async fn enroll(self, ui: &mut impl Interaction) -> Result<Key> {
+        Ok(self.complete(ui, None).await?.head)
+    }
+    pub async fn enroll_with_info(
+        self,
+        ui: &mut impl Interaction,
+        info: &DeviceInfo,
+    ) -> Result<PeerReceipt> {
+        self.complete(ui, Some(info)).await
+    }
+    pub(crate) async fn complete(
+        mut self,
+        ui: &mut impl Interaction,
+        info: Option<&DeviceInfo>,
+    ) -> Result<PeerReceipt> {
         if self.progress() != Progress::Requested {
             return Err(Denied);
         }
         self.attempt.state = Progress::Authenticating;
-        let result = self.exchange(ui).await;
+        let result = self.exchange(ui, info).await;
         if result.is_err() && self.attempt.state != Progress::Authorized {
             let _ = self.cancel().await;
         }
         result
     }
-    async fn exchange(&mut self, ui: &mut impl Interaction) -> Result<Key> {
+    async fn exchange(
+        &mut self,
+        ui: &mut impl Interaction,
+        info: Option<&DeviceInfo>,
+    ) -> Result<PeerReceipt> {
         let local = self.owner.local.as_ref().ok_or(Denied)?;
         let c = self.owner.membership().ok_or(Denied)?;
         let a = Peer {
@@ -263,45 +345,86 @@ impl<T: Transport> Reservation<'_, T> {
             (None, Some(n)) => n.as_bytes(),
             _ => return Err(Invalid),
         };
-        let profile = Profile::new(&self.owner.p, self.attempt.ticket, a, b, secret)?;
-        self.scan = None;
-        let (pa, state) = std::panic::catch_unwind(|| {
-            PartyA::<Spake2P256>::start(
-                &profile.w,
-                &profile.a,
-                &profile.b,
-                &[],
-                &mut rand_core::UnwrapErr(getrandom::SysRng),
-            )
-        })
-        .map_err(|_| Entropy)?
-        .map_err(|_| Invalid)?;
-        let hello = [&a.device[..], &a.keys.sign, &a.keys.kem, point(&pa)?].concat();
         let mut relay = Mailbox {
             client: self.owner,
             attempt: &mut self.attempt,
             owner: true,
+            round: 0,
         };
-        relay.frame(1, &hello, None).await?;
-        if let Some(n) = digits
-            && !matches!(ui.respond(Prompt::Display(&n)).await?, Answer::Continue)
-        {
-            return Err(Denied);
-        }
-        let reply = relay.wait(2, ui).await?;
-        if reply.len() != 97 {
-            return Err(Invalid);
-        }
-        let output = state.finish(point(&reply[..65])?).map_err(|_| Denied)?;
-        let channel = Channel::confirm(&output, &reply[65..], profile.context, &hello, &reply)?;
-        relay.frame(3, &output.confirmation_mac, None).await?;
+        let (channel, confirmation) = loop {
+            let profile = Profile::new(
+                &self.owner.p,
+                relay.attempt.ticket,
+                a,
+                b,
+                secret,
+                relay.round,
+            )?;
+            let (pa, state) = std::panic::catch_unwind(|| {
+                PartyA::<Spake2P256>::start(
+                    &profile.w,
+                    &profile.a,
+                    &profile.b,
+                    &[],
+                    &mut rand_core::UnwrapErr(getrandom::SysRng),
+                )
+            })
+            .map_err(|_| Entropy)?
+            .map_err(|_| Invalid)?;
+            let hello = [&a.device[..], &a.keys.sign, &a.keys.kem, point(&pa)?].concat();
+            relay.frame(1, &hello, None).await?;
+            let started = Instant::now();
+            if relay.round == 0
+                && let Some(n) = &digits
+                && !matches!(ui.respond(Prompt::Display(n)).await?, Answer::Continue)
+            {
+                return Err(Denied);
+            }
+            let reply = relay.wait(2, ui).await?;
+            if reply.len() != 97 {
+                return Err(Invalid);
+            }
+            let output = state.finish(point(&reply[..65])?).map_err(|_| Denied)?;
+            match Channel::confirm(&output, &reply[65..], profile.context, &hello, &reply) {
+                Ok(channel) => break (channel, output.confirmation_mac.clone()),
+                // Only a failed desktop confirmation can restart the exchange.
+                Err(Denied) if digits.is_some() => {
+                    while started.elapsed() < Duration::from_secs(ROUND_SECONDS) {
+                        relay.attempt.alive()?;
+                        if !matches!(ui.respond(Prompt::Wait).await?, Answer::Continue) {
+                            return Err(Denied);
+                        }
+                    }
+                    relay.round = relay.round.checked_add(1).ok_or(Denied)?;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        drop(digits);
+        self.scan = None;
+        relay.frame(3, &confirmation, None).await?;
         let ready = relay.wait(4, ui).await?;
-        if ready.as_slice() != channel.ready()?.as_slice() {
+        let (proof, peer_info) = if info.is_some() {
+            let (proof, details) = channel.applicant_channel()?.split_info(&ready)?;
+            (proof, Some(details))
+        } else {
+            (Zeroizing::new(ready), None)
+        };
+        if proof.as_slice() != channel.ready()?.as_slice() {
             return Err(Denied);
         }
         relay.attempt.state = Progress::Approval;
-        if !matches!(ui.respond(Prompt::Approve{device:b.device,rights:ACCESS}).await?,Answer::Approve(id) if id==b.device)
-        {
+        let answer = match &peer_info {
+            Some(details) => ui.review(b.device, details).await?,
+            None => {
+                ui.respond(Prompt::Approve {
+                    device: b.device,
+                    rights: ACCESS,
+                })
+                .await?
+            }
+        };
+        if !matches!(answer,Answer::Approve(id) if id==b.device) {
             return Err(Denied);
         }
         relay.attempt.alive()?;
@@ -320,17 +443,39 @@ impl<T: Transport> Reservation<'_, T> {
         }
         .sign(&local.signing());
         let next = c.next(&record)?;
-        let sealed = channel.seal(&record)?;
+        let sealed = match info {
+            Some(details) => channel.with_info(&record, details)?,
+            None => channel.seal(&record)?,
+        };
         relay.attempt.state = Progress::Authorized;
         operation::reconcile();
         relay.frame(5, &sealed, Some(&record)).await?;
-        Ok(next.head)
+        Ok(PeerReceipt {
+            head: next.head,
+            owner: a.device,
+            peer: b.device,
+            info: peer_info,
+        })
     }
 }
 /// Verified, opaque one-use enrollment. No device secrets leave the SDK.
 pub struct Enrollment(Local);
 impl<T: Transport> Applicant<'_, T> {
-    pub async fn authenticate(mut self, ui: &mut impl Interaction) -> Result<Enrollment> {
+    pub async fn authenticate(self, ui: &mut impl Interaction) -> Result<Enrollment> {
+        self.complete(ui, None).await
+    }
+    pub async fn authenticate_with_info(
+        self,
+        ui: &mut impl Interaction,
+        info: &DeviceInfo,
+    ) -> Result<Enrollment> {
+        self.complete(ui, Some(info)).await
+    }
+    async fn complete(
+        mut self,
+        ui: &mut impl Interaction,
+        info: Option<&DeviceInfo>,
+    ) -> Result<Enrollment> {
         if self.progress() != Progress::Requested {
             return Err(Denied);
         }
@@ -344,57 +489,95 @@ impl<T: Transport> Applicant<'_, T> {
             client: self.client,
             attempt: &mut self.attempt,
             owner: false,
+            round: 0,
         };
-        let hello = relay.wait(1, ui).await?;
-        if hello.len() != 161 {
-            return Err(Invalid);
-        }
-        let a = Peer {
-            device: hello[..32].try_into().unwrap(),
-            keys: Keys {
-                sign: hello[32..64].try_into().unwrap(),
-                kem: hello[64..96].try_into().unwrap(),
-            },
-        }
-        .check()?;
-        let pa = point(&hello[96..])?;
         let p = &self.client.p;
         let ticket = relay.attempt.ticket;
-        let profile = match scan {
-            Some(scan) if scan.peer == a => Profile::new(p, ticket, a, b, scan.secret.as_ref())?,
-            Some(_) => return Err(Conflict),
-            None => {
-                let Answer::Code(digits) = ui.respond(Prompt::Enter).await? else {
-                    return Err(Denied);
-                };
-                if digits.len() != 8 {
-                    return Err(Invalid);
-                }
-                Profile::new(p, ticket, a, b, digits.as_bytes())?
+        let mut pinned = None;
+        let (a, channel) = loop {
+            let hello = relay.wait(1, ui).await?;
+            if hello.len() != 161 {
+                return Err(Invalid);
             }
+            let a = Peer {
+                device: hello[..32].try_into().unwrap(),
+                keys: Keys {
+                    sign: hello[32..64].try_into().unwrap(),
+                    kem: hello[64..96].try_into().unwrap(),
+                },
+            }
+            .check()?;
+            let pa = point(&hello[96..])?;
+            if pinned.replace(a).is_some_and(|previous| previous != a) {
+                return Err(Conflict);
+            }
+            let profile = match &scan {
+                Some(scan) if scan.peer == a => {
+                    Profile::new(p, ticket, a, b, scan.secret.as_ref(), relay.round)?
+                }
+                Some(_) => return Err(Conflict),
+                None => {
+                    let Answer::Code(digits) = ui
+                        .respond(if relay.round == 0 {
+                            Prompt::Enter
+                        } else {
+                            Prompt::InvalidCode
+                        })
+                        .await?
+                    else {
+                        return Err(Denied);
+                    };
+                    if digits.len() != 8 {
+                        return Err(Invalid);
+                    }
+                    Profile::new(p, ticket, a, b, digits.as_bytes(), relay.round)?
+                }
+            };
+            relay.attempt.alive()?;
+            let (pb, state) = std::panic::catch_unwind(|| {
+                PartyB::<Spake2P256>::start(
+                    &profile.w,
+                    &profile.a,
+                    &profile.b,
+                    &[],
+                    &mut rand_core::UnwrapErr(getrandom::SysRng),
+                )
+            })
+            .map_err(|_| Entropy)?
+            .map_err(|_| Invalid)?;
+            let output = state.finish(pa).map_err(|_| Denied)?;
+            let reply = [point(&pb)?, &output.confirmation_mac].concat();
+            relay.frame(2, &reply, None).await?;
+            let mac = relay.wait(3, ui).await?;
+            if scan.is_none() && mac == RETRY_CODE {
+                relay.round = relay.round.checked_add(1).ok_or(Denied)?;
+                continue;
+            }
+            break (
+                a,
+                Channel::confirm(&output, &mac, profile.context, &hello, &reply)?,
+            );
         };
-        relay.attempt.alive()?;
-        let (pb, state) = std::panic::catch_unwind(|| {
-            PartyB::<Spake2P256>::start(
-                &profile.w,
-                &profile.a,
-                &profile.b,
-                &[],
-                &mut rand_core::UnwrapErr(getrandom::SysRng),
-            )
-        })
-        .map_err(|_| Entropy)?
-        .map_err(|_| Invalid)?;
-        let output = state.finish(pa).map_err(|_| Denied)?;
-        let reply = [point(&pb)?, &output.confirmation_mac].concat();
-        relay.frame(2, &reply, None).await?;
-        let mac = relay.wait(3, ui).await?;
-        let channel = Channel::confirm(&output, &mac, profile.context, &hello, &reply)?;
-        relay.frame(4, channel.ready()?.as_ref(), None).await?;
+        drop(scan);
+        let ready = channel.ready()?;
+        if let Some(details) = info {
+            let frame = channel
+                .applicant_channel()?
+                .with_info(ready.as_ref(), details)?;
+            relay.frame(4, &frame, None).await?;
+        } else {
+            relay.frame(4, ready.as_ref(), None).await?;
+        }
         if !matches!(ui.respond(Prompt::AwaitApproval).await?, Answer::Continue) {
             return Err(Denied);
         }
-        let record = channel.open(&relay.wait(5, ui).await?)?;
+        let delivery = relay.wait(5, ui).await?;
+        let (record, owner_info) = if info.is_some() {
+            let (record, details) = channel.split_info(&delivery)?;
+            (record, Some(details))
+        } else {
+            (Zeroizing::new(channel.open(&delivery)?), None)
+        };
         let event = Event::inspect(&record)?;
         if event.origin != *p
             || event.op != "enroll"
@@ -427,7 +610,7 @@ impl<T: Transport> Applicant<'_, T> {
             }
             for item in page.records {
                 if replay.cursor().0 + 1 == event.revision {
-                    if decode(&item)? != record
+                    if decode(&item)? != *record
                         || replay.chain_ref()?.device(a.device, 1)?.keys != a.keys
                     {
                         return Err(Conflict);
@@ -459,11 +642,34 @@ impl<T: Transport> Applicant<'_, T> {
         local.id = chain.id;
         local.head = chain.head;
         local.revision = chain.revision;
+        if let Some(details) = owner_info
+            && chain.devices.contains_key(&a.device)
+        {
+            local.peers.insert(a.device, details);
+        }
         local.checkpoint = Some(chain);
         Ok(Enrollment(local))
     }
 }
 impl<T: Transport> Client<T> {
+    /// Cache only after confirming this owner's exact signed enrollment in membership.
+    pub async fn confirm_peer(&mut self, receipt: PeerReceipt) -> Result<()> {
+        self.resume().await?;
+        let chain = self.membership().ok_or(Denied)?;
+        if self.device() != Some(receipt.owner)
+            || chain.head != receipt.head
+            || !chain.devices.contains_key(&receipt.peer)
+        {
+            return Err(Conflict);
+        }
+        if let Some(info) = receipt.info {
+            let mut local = self.local.clone().ok_or(Denied)?;
+            local.peers.insert(receipt.peer, info);
+            self.store.save(&local)?;
+            self.local = Some(local);
+        }
+        Ok(())
+    }
     /// Commit only after full replay, then obtain a fresh device-bound session.
     pub async fn accept_enrollment(&mut self, enrollment: Enrollment) -> Result<()> {
         if self.state() != State::Empty
@@ -515,19 +721,71 @@ mod tests {
         assert!(c.next(&altered.sign(&signing)).is_err());
         for (mode, secret) in [("desktop", b"00012345".to_vec()), ("qr", (0..32).collect())] {
             let v = &enrollment[mode];
-            let profile = Profile::new(p, ticket, a, b, &secret).unwrap();
+            let profile = Profile::new(p, ticket, a, b, &secret, 0).unwrap();
             assert_eq!(encode(&profile.context), v["context"]);
+            let retry = Profile::new(p, ticket, a, b, &secret, 1);
+            if mode == "desktop" {
+                let retry = retry.unwrap();
+                let vector = &enrollment["retry"];
+                assert_ne!(retry.context, profile.context);
+                assert_eq!(encode(&retry.context), vector["context"]);
+                assert_eq!(encode(&P256Group::scalar_to_bytes(&retry.w)), vector["w"]);
+                assert_eq!(encode(&retry.a), vector["a"]);
+                assert_eq!(encode(&retry.b), vector["b"]);
+            } else {
+                assert!(retry.is_err());
+            }
             assert_eq!(encode(&P256Group::scalar_to_bytes(&profile.w)), v["w"]);
             assert_eq!(encode(&profile.a), v["a"]);
             assert_eq!(encode(&profile.b), v["b"]);
             assert_ne!(
-                Profile::new(p, ticket, b, a, &secret).unwrap().context,
+                Profile::new(p, ticket, b, a, &secret, 0).unwrap().context,
                 profile.context
             );
         }
         for invalid in [&b"0012345"[..], b"0001234A", &ZERO] {
-            assert!(Profile::new(p, ticket, a, b, invalid).is_err());
+            assert!(Profile::new(p, ticket, a, b, invalid, 0).is_err());
         }
+    }
+    #[test]
+    fn encrypted_profiles_are_directional_padded_and_transcript_bound() {
+        let mut channel = Channel {
+            key: Zeroizing::new(random().unwrap()),
+            binding: random().unwrap(),
+        };
+        let info = DeviceInfo::new("Synthetic laptop", "MacBook Pro", "macOS").unwrap();
+        let other = DeviceInfo::new(&"é".repeat(48), &"M".repeat(80), &"S".repeat(24)).unwrap();
+        let guest = channel.applicant_channel().unwrap();
+        let proof = channel.ready().unwrap();
+        let mut raw = guest.with_info(proof.as_ref(), &info).unwrap();
+        assert_eq!(raw.len(), PROFILE_READY_BYTES);
+        assert_eq!(
+            raw.len(),
+            guest.with_info(proof.as_ref(), &other).unwrap().len()
+        );
+        assert!(
+            !raw.windows(info.name().len())
+                .any(|v| v == info.name().as_bytes())
+        );
+        let (opened, label) = guest.split_info(&raw).unwrap();
+        assert_eq!(&opened[..], proof.as_ref());
+        assert_eq!(label.model(), info.model());
+        assert!(channel.split_info(&raw).is_err());
+        channel.binding[2] ^= 1;
+        assert!(
+            channel
+                .applicant_channel()
+                .unwrap()
+                .split_info(&raw)
+                .is_err()
+        );
+        raw[55] ^= 1;
+        assert!(guest.split_info(&raw).is_err());
+        assert!(
+            guest
+                .split_info(&guest.seal(&[0; PROFILE_BYTES]).unwrap())
+                .is_err()
+        );
     }
     #[test]
     fn receipt_requires_identical_transcript() {

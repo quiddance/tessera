@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "sync-preview")]
+pub mod collections;
 #[cfg(feature = "pairing-preview")]
 pub mod reservations;
 use crate::operation::{self, Expiry, Stage};
@@ -256,7 +258,56 @@ impl Draft {
 pub enum ServiceRequest {
     Entitlements,
     Checkout,
+    QuarterlyCheckout,
+    AnnualCheckout,
     Portal,
+}
+// Only display data crosses the native interface. Never pass provider IDs,
+// checkout URLs or unrelated fields through an offer.
+#[cfg(any(test, all(feature = "native", tessera_platform)))]
+pub(crate) fn subscription_offers(value: &Value) -> Result<Vec<Value>> {
+    if value.is_null() {
+        return Ok(vec![]);
+    }
+    let rows = value
+        .as_array()
+        .filter(|items| items.len() <= 3)
+        .ok_or(Invalid)?;
+    let mut result = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for row in rows {
+        let months = row["months"]
+            .as_u64()
+            .filter(|m| matches!(m, 1 | 3 | 12))
+            .ok_or(Invalid)?;
+        let amount = row["amount"]
+            .as_u64()
+            .filter(|value| (1..=99_999_999).contains(value))
+            .ok_or(Invalid)?;
+        let currency = row["currency"]
+            .as_str()
+            .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_lowercase()))
+            .ok_or(Invalid)?;
+        if !seen.insert(months) {
+            return Err(Invalid);
+        }
+        result.push(serde_json::json!({"months":months,"amount":amount,"currency":currency}));
+    }
+    Ok(result)
+}
+#[test]
+fn native_offers_are_bounded_and_minimal() {
+    let row = serde_json::json!({"months":3,"currency":"usd","amount":3000,"id":"ignored"});
+    let offers = subscription_offers(&serde_json::json!([row])).unwrap();
+    assert_eq!(
+        offers[0],
+        serde_json::json!({"months":3,"currency":"usd","amount":3000})
+    );
+    assert!(subscription_offers(&serde_json::json!([row, row])).is_err());
+    assert!(
+        subscription_offers(&serde_json::json!([{"months":4,"currency":"usd","amount":11000}]))
+            .is_err()
+    );
 }
 pub enum ServiceResponse {
     Entitlement { capability: String, active: bool },
@@ -320,6 +371,14 @@ impl<T: Transport> Client<T> {
         let local = self.local.as_ref()?;
         (self.state() == State::Connected && !local.device_name.is_empty())
             .then_some(local.device_name.as_str())
+    }
+    /// Last display details shared directly during enrollment, for a current verified peer.
+    pub fn peer_info(&self, id: Key) -> Option<&DeviceInfo> {
+        if self.state() != State::Connected {
+            return None;
+        }
+        self.membership()?.devices.get(&id)?;
+        self.local.as_ref()?.peers.get(&id)
     }
     pub fn prepare(&self) -> Result<Draft> {
         if self.local.is_some() {
@@ -398,6 +457,7 @@ impl<T: Transport> Client<T> {
             if chain.devices.is_empty() {
                 next.device_name = Zeroizing::new(String::new());
             }
+            next.peers.retain(|id, _| chain.devices.contains_key(id));
             next.checkpoint = Some(chain.clone());
             next.pending.clear();
             operation::stage(Stage::Storage);
@@ -561,6 +621,35 @@ impl<T: Transport> Client<T> {
         .sign(&l.signing(), time)?;
         self.io.post(&self.p, path, headers, body).await
     }
+    /// Current service-authorized membership, without exposing a session secret.
+    #[cfg(feature = "sync-preview")]
+    pub fn sync_identity(&self) -> Option<(&str, Key, Key, u64)> {
+        let chain = self.membership()?;
+        let device = self.device()?;
+        chain.device(device, 4).ok()?;
+        (self.state() == State::Connected).then_some((&self.p, chain.id, device, chain.revision))
+    }
+
+    /// Sign only the bounded sync operation for the account that owns this outbox.
+    /// A transfer refusal must not sign the device out of unrelated services.
+    #[cfg(feature = "sync-preview")]
+    pub async fn sync_exchange(&self, owner: Key, payload: Vec<u8>) -> Result<Vec<u8>> {
+        if payload.is_empty() || payload.len() > 16384 {
+            return Err(Invalid);
+        }
+        let chain = self.membership().ok_or(Denied)?;
+        if self.state() != State::Connected || chain.id != owner {
+            return Err(Denied);
+        }
+        chain.device(self.device().ok_or(Denied)?, 4)?;
+        self.signed_with(
+            "/v1/sync-exchange",
+            payload,
+            self.session.as_ref().ok_or(Denied)?,
+        )
+        .await
+    }
+
     pub async fn service(&mut self, request: ServiceRequest) -> Result<ServiceResponse> {
         if self.session.as_ref().is_some_and(|s| !s.current()) {
             self.resume().await?
@@ -569,7 +658,9 @@ impl<T: Transport> Client<T> {
             return Err(Denied);
         }
         let stage = match request {
-            ServiceRequest::Checkout => Stage::Checkout,
+            ServiceRequest::Checkout
+            | ServiceRequest::QuarterlyCheckout
+            | ServiceRequest::AnnualCheckout => Stage::Checkout,
             ServiceRequest::Portal => Stage::Portal,
             ServiceRequest::Entitlements => Stage::Entitlements,
         };
@@ -582,12 +673,19 @@ impl<T: Transport> Client<T> {
             operation::reconcile();
         }
         let (path, host) = match request {
-            ServiceRequest::Checkout => ("/v1/checkout", "https://checkout.stripe.com/"),
+            ServiceRequest::Checkout
+            | ServiceRequest::QuarterlyCheckout
+            | ServiceRequest::AnnualCheckout => ("/v1/checkout", "https://checkout.stripe.com/"),
             ServiceRequest::Portal => ("/v1/portal", "https://billing.stripe.com/"),
             ServiceRequest::Entitlements => ("/v1/entitlements", ""),
         };
+        let payload: &[u8] = match request {
+            ServiceRequest::QuarterlyCheckout => br#"{"months":3}"#,
+            ServiceRequest::AnnualCheckout => br#"{"months":12}"#,
+            _ => b"{}",
+        };
         let result = self
-            .signed_with(path, b"{}".to_vec(), self.session.as_ref().ok_or(Denied)?)
+            .signed_with(path, payload.to_vec(), self.session.as_ref().ok_or(Denied)?)
             .await;
         if matches!(result, Err(Denied)) {
             self.session = None;
