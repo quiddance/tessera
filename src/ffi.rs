@@ -80,6 +80,20 @@ pub extern "C" fn tessera_pair_available_v1() -> u32 {
 }
 #[cfg(not(all(feature = "pairing-preview", tessera_platform)))]
 #[unsafe(no_mangle)]
+pub extern "C" fn tessera_pair_v2(
+    _: u32,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const u8,
+    _: usize,
+    _: *const c_char,
+    _: *const c_char,
+    _: *const c_char,
+) -> *mut TesseraJob {
+    ptr::null_mut()
+}
+#[cfg(not(all(feature = "pairing-preview", tessera_platform)))]
+#[unsafe(no_mangle)]
 pub extern "C" fn tessera_pair_v1(
     _: u32,
     _: *const c_char,
@@ -135,7 +149,7 @@ unsafe fn start(
     v2: bool,
 ) -> *mut TesseraJob {
     if tessera_capabilities_v1() == 0
-        || command > 6
+        || command > if v2 { 10 } else { 6 }
         || (!v2 && command == 0)
         || database.is_null()
         || kit.is_null()
@@ -147,7 +161,12 @@ unsafe fn start(
     let (Ok(db), Ok(file)) = (db.to_str(), file.to_str()) else {
         return ptr::null_mut();
     };
-    if db.len() > 4096 || file.len() > 4096 {
+    if db.len() > 4096
+        || file.len() > 4096
+        || (command == 10 && (!db.is_empty() || !file.is_empty()))
+        || ((7..=9).contains(&command)
+            && (!file.is_empty() || !std::path::Path::new(db).is_absolute()))
+    {
         return ptr::null_mut();
     }
     let (db, file) = (db.to_owned(), file.to_owned());
@@ -544,6 +563,23 @@ async fn execute(op: u32, db: &str, file: &str, v2: bool) -> Result<Zeroizing<Ve
     use client::{Client, Https, ServiceRequest as Req, ServiceResponse as Res, State};
     use serde_json::json;
     let p = ORIGIN.ok_or(Unsupported)?;
+    if v2 && op == 10 {
+        use client::Transport;
+        operation::stage(Stage::Entitlements);
+        let bytes = Https::new()?
+            .post(
+                p,
+                "/v1/offers",
+                vec![("content-type", "application/json".into())],
+                b"{}".to_vec(),
+            )
+            .await?;
+        let result: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
+        let offers = client::subscription_offers(&result["offers"])?;
+        return Ok(Zeroizing::new(
+            serde_json::to_vec(&offers).map_err(|_| Invalid)?,
+        ));
+    }
     operation::stage(Stage::Storage);
     if v2 && (op == 0 || op >= 3) {
         if !store::Store::has_saved_identity(db.as_ref(), p)? {
@@ -560,8 +596,22 @@ async fn execute(op: u32, db: &str, file: &str, v2: bool) -> Result<Zeroizing<Ve
         None
     };
     operation::stage(Stage::Storage);
-    let store = store::Store::open(db.as_ref(), p, &mut credentials(db, p)?)?;
+    let overview = v2 && op == 7;
+    let store = if overview {
+        store::Store::open_existing(db.as_ref(), p, &mut credentials(db, p)?)?
+    } else {
+        store::Store::open(db.as_ref(), p, &mut credentials(db, p)?)?
+    };
     let mut c = Client::open(p, Https::new()?, store)?;
+    // A pane visit may verify membership, but must never submit a pending signed change.
+    if overview && c.state() == State::Pending {
+        return status(if c.pending_recovery()? {
+            "pendingRecovery"
+        } else {
+            "pending"
+        });
+    }
+    let op = if overview { 3 } else { op };
     if op == 1 {
         let draft = c.prepare()?;
         let read = kit_file(file, Some(&draft.export()))?;
@@ -602,12 +652,34 @@ async fn execute(op: u32, db: &str, file: &str, v2: bool) -> Result<Zeroizing<Ve
     if v2 && let Some(name) = c.current_device_name() {
         v["currentDeviceName"] = json!(name);
     }
+    if v2 {
+        // Keep peer labels optional even on large memberships. Leave room for hosted URLs.
+        let mut budget =
+            12000usize.saturating_sub(serde_json::to_vec(&v).map_err(|_| Invalid)?.len());
+        for (entry, id) in v["devices"]
+            .as_array_mut()
+            .ok_or(Invalid)?
+            .iter_mut()
+            .zip(chain.devices.keys())
+        {
+            if let Some(info) = c.peer_info(*id) {
+                let value = info.json();
+                let size = serde_json::to_vec(&value).map_err(|_| Invalid)?.len() + 8;
+                if let Some(left) = budget.checked_sub(size) {
+                    entry["info"] = value;
+                    budget = left;
+                }
+            }
+        }
+    }
     if v2 && op <= 4 && chain.device(device, 4).is_err() {
         v["unavailable"] = json!(true);
         return Ok(Zeroizing::new(serde_json::to_vec(&v).map_err(|_| Invalid)?));
     }
     let request = match op {
         5 => Req::Checkout,
+        8 => Req::QuarterlyCheckout,
+        9 => Req::AnnualCheckout,
         6 => Req::Portal,
         _ => Req::Entitlements,
     };

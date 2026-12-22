@@ -55,13 +55,15 @@ public final class Fixture extends Activity {
         android.util.Log.i("TesseraFixture", "Inspect passed");
         finishJob(TesseraJob.refresh(a), false);
         android.util.Log.i("TesseraFixture", "Reopen passed");
-        try (TesseraJob owner = TesseraJob.pair(a, 2, "example", new byte[0])) {
+        try (TesseraJob owner = TesseraJob.pairWithInfo(a, 2, "example", new byte[0], "Host", "Tablet", "Android")) {
             byte[] qr = receive(owner, 2);
-            try (TesseraJob guest = TesseraJob.pair(b, 4, "example", qr)) {
+            try (TesseraJob guest = TesseraJob.pairWithInfo(b, 4, "example", qr, "Guest", "Phone", "Android")) {
                 Arrays.fill(qr, (byte)0);
                 receive(guest, 6);
-                byte[] target = receive(owner, 5);
-                if (owner.reply(5, target) != 0) throw new AssertionError("approval");
+                JSONObject request = new JSONObject(new String(receive(owner, 7), StandardCharsets.UTF_8));
+                if (!request.getJSONObject("info").getString("name").equals("Guest")) throw new AssertionError("name");
+                byte[] target = request.getString("id").getBytes(StandardCharsets.UTF_8);
+                if (owner.reply(7, target) != 0) throw new AssertionError("approval");
                 android.util.Log.i("TesseraFixture", "Step 3");
                 finishJob(owner, false);
                 android.util.Log.i("TesseraFixture", "Step 4");

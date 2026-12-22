@@ -8,6 +8,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use minicbor::{Decoder, Encoder};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(feature = "sync-preview")]
+pub mod collections;
 pub mod http;
 #[cfg(feature = "pairing-preview")]
 pub mod reservation;

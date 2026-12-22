@@ -1,4 +1,6 @@
 pub mod client;
+mod device_info;
+pub use device_info::DeviceInfo;
 pub mod operation;
 pub mod pairing;
 mod reconcile;
@@ -98,6 +100,7 @@ impl Kit {
 struct Local {
     checkpoint: Option<Chain>,
     device_name: Zeroizing<String>,
+    peers: std::collections::BTreeMap<Key, DeviceInfo>,
     device: Key,
     sign: Zeroizing<Key>,
     kem: Zeroizing<Key>,
@@ -117,6 +120,7 @@ impl Local {
         Ok(Self {
             checkpoint: None,
             device_name: Zeroizing::new(String::new()),
+            peers: Default::default(),
             device: random()?,
             sign: Zeroizing::new(random()?),
             kem: Zeroizing::new(random()?),

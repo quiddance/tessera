@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets;
 public final class TesseraJob implements AutoCloseable {
     private long handle;
     private static native long begin(int op, byte[] db, byte[] input, byte[] value, byte[] target, int rights);
+    private static native long beginNamed(int mode, byte[] db, byte[] input, byte[] scheme,
+            byte[] name, byte[] model, byte[] platform);
     private static native int read(long handle, int op, byte[] out);
     private static native int respond(long handle, int kind, byte[] value);
     private static native int snapshot(long handle, int[] out);
@@ -26,6 +28,9 @@ public final class TesseraJob implements AutoCloseable {
         handle = value;
     }
     private static TesseraJob create(int op, File db, byte[] input, String value, String target, int rights) {
+        return new TesseraJob(begin(op, database(db), input, utf8(value), utf8(target), rights));
+    }
+    private static byte[] database(File db) {
         if (!db.isAbsolute()) throw new IllegalArgumentException("Use a private absolute path");
         // Android may alias /data/user/0 to /data/data. Resolve only the trusted
         // parent so SQLite can continue refusing symlinks at the selected leaf.
@@ -33,7 +38,7 @@ public final class TesseraJob implements AutoCloseable {
             File parent = db.getParentFile();
             if (parent == null) throw new IllegalArgumentException();
             File path = new File(parent.getCanonicalFile(), db.getName());
-            return new TesseraJob(begin(op, utf8(path.getPath()), input, utf8(value), utf8(target), rights));
+            return utf8(path.getPath());
         } catch (java.io.IOException unavailable) {
             throw new IllegalStateException("Private storage unavailable");
         }
@@ -55,6 +60,13 @@ public final class TesseraJob implements AutoCloseable {
     public static TesseraJob pair(File db, int mode, String scheme, byte[] payload) {
         if (mode < 1 || mode > 4) throw new IllegalArgumentException();
         return create(20 + mode, db, payload, scheme, "", 0);
+    }
+    /** Only pass user-reviewed display details. Notice 7 carries JSON. Reply with its id only. */
+    public static TesseraJob pairWithInfo(File db, int mode, String scheme, byte[] payload,
+            String name, String model, String platform) {
+        if (mode < 1 || mode > 4) throw new IllegalArgumentException();
+        return new TesseraJob(beginNamed(mode, database(db), payload, utf8(scheme),
+                utf8(name), utf8(model), utf8(platform)));
     }
     private long live() {
         if (handle == 0) throw new IllegalStateException("Job closed");

@@ -12,6 +12,7 @@ publish = false
 crate-type = ["rlib","cdylib","staticlib"]
 
 [features]
+sync-preview = ["tessera-wire/sync-preview"]
 mobile-credentials = ["dep:cc","dep:rustix"]
 desktop-credentials = ["dep:windows-sys", "dep:secret-service", "dep:rustix"]
 pairing-preview = ["tessera-wire/pairing-preview", "dep:pakery-spake2", "dep:pakery-core", "dep:pakery-crypto", "dep:getrandom", "dep:rand_core"]

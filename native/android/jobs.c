@@ -45,6 +45,26 @@ JNIEXPORT jlong JNICALL ENTRY(begin)(JNIEnv *env, jclass cls, jint op, jbyteArra
     return (jlong)(uintptr_t)job;
 }
 
+JNIEXPORT jlong JNICALL ENTRY(beginNamed)(JNIEnv *env, jclass cls, jint mode, jbyteArray database,
+        jbyteArray input, jbyteArray scheme, jbyteArray name, jbyteArray model, jbyteArray platform) {
+    (void)cls;
+    char db[4097], payload[513], uri[33], label[97], hardware[81], system[25];
+    TesseraJob *job = NULL;
+    int n = bytes(env, input, payload, sizeof payload, mode == 4);
+    if (n >= 0 && bytes(env, database, db, sizeof db, 0) >= 0 &&
+        bytes(env, scheme, uri, sizeof uri, 0) >= 0 &&
+        bytes(env, name, label, sizeof label, 0) >= 0 &&
+        bytes(env, model, hardware, sizeof hardware, 0) >= 0 &&
+        bytes(env, platform, system, sizeof system, 0) >= 0) {
+        job = tessera_pair_v2(mode, db, uri, (uint8_t *)payload, n, label, hardware, system);
+    }
+    wipe(payload, sizeof payload);
+    wipe(label, sizeof label);
+    wipe(hardware, sizeof hardware);
+    wipe(system, sizeof system);
+    return (jlong)(uintptr_t)job;
+}
+
 JNIEXPORT jint JNICALL ENTRY(read)(JNIEnv *env, jclass cls, jlong handle, jint op, jbyteArray out) {
     (void)cls;
     TesseraJob *job = (TesseraJob *)(uintptr_t)handle;

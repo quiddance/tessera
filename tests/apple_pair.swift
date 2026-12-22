@@ -39,18 +39,22 @@ func receive(_ handle: OpaquePointer, _ expected: Int32) -> [UInt8] {
 precondition(tessera_pair_available_v1() == 1)
 let original = finish(tessera_start_v2(1, a, kit))
 precondition(original["state"] as? String == "connected")
-let host = tessera_pair_v1(2, a, "example", nil, 0)!
+let host = tessera_pair_v2(2, a, "example", nil, 0, "Host", "Tablet", "iPadOS")!
 var qr = receive(host, 2)
-let guest = tessera_pair_v1(4, b, "example", qr, qr.count)!
+let guest = tessera_pair_v2(4, b, "example", qr, qr.count, "Guest", "Phone", "iOS")!
 _ = qr.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) }
 _ = receive(guest, 6)
-let target = receive(host, 5)
-precondition(tessera_pair_reply_v1(host, 5, target, target.count) == 0)
+let approval = try JSONSerialization.jsonObject(with: Data(receive(host, 7))) as! Payload
+precondition((approval["info"] as? Payload)?["name"] as? String == "Guest")
+let target = Array((approval["id"] as! String).utf8)
+precondition(tessera_pair_reply_v1(host, 7, target, target.count) == 0)
 precondition(finish(host)["state"] as? String == "paired")
 precondition(finish(guest)["state"] as? String == "paired")
 let after = finish(tessera_start_v2(3, b, ""))
 precondition(after["rights"] as? Int == 4)
 precondition(after["device"] as? String == String(decoding: target, as: UTF8.self))
+let ownerDetails = (after["devices"] as! [Payload]).compactMap { $0["info"] as? Payload }
+precondition(ownerDetails.count == 1 && ownerDetails[0]["name"] as? String == "Host")
 let review = finish(tessera_preview_recovery_v1(c, kit))
 precondition(review["deviceCount"] as? Int == 2)
 _ = finish(tessera_recover_confirmed_v1(c, kit, review["head"] as! String))

@@ -151,13 +151,28 @@ pub fn verify_join(origin: &str, raw: &[u8], now: u64) -> Result<(Ticket, Peer)>
     Ok((t, peer))
 }
 
-/// Single-assignment mailbox. Even frames come from the joining device.
+/// Poll result for step 3 when the owner has already started the next round.
+/// Never a valid confirmation (32 bytes), or a writable frame.
+pub const RETRY_CODE: &[u8] = &[0];
+pub const ROUND_SECONDS: u64 = 2;
+
+fn initial_round(round: &u8) -> bool {
+    *round == 0
+}
+
+/// Single-assignment mailbox per round. Even frames come from the joining device.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Frame {
     pub session: String,
     pub expires: u64,
+    #[serde(default, skip_serializing_if = "initial_round")]
+    pub round: u8,
     pub step: u8,
     pub payload: String,
     pub record: Option<String>,
 }
+
+/// Optional encrypted peer metadata is padded to one fixed-size field.
+pub const PROFILE_BYTES: usize = 256;
+pub const PROFILE_READY_BYTES: usize = 32 + PROFILE_BYTES + 40;
