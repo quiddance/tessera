@@ -1,8 +1,59 @@
-# Tessera
+<p align="center">
+  <a href="https://quid.dance/projects/tessera/"><img src=".github/logo.svg" alt="Tessera logo" width="112" height="112"></a>
+</p>
 
-Private headless Rust SDK. Development only. Single-device by default. Authenticated enrollment is confined to explicit preview builds. No authorized production endpoint or public distribution.
+<h1 align="center">Tessera</h1>
 
-Check out sibling `custos` (c3bd01f2). Use Rust 1.96. The SDK has no browser or UI dependency. The server links only the wire crate. The test vector in tests/fixtures is a byte-for-byte snapshot from tessera-protocol 24a6119. Compare against the independently reproduced output before updating it. No cross-repository credential is required for the SDK.
+<p align="center">
+  <strong>A headless Rust SDK for account and device management</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/quiddance/tessera/actions/workflows/sdk.yml"><img src="https://github.com/quiddance/tessera/actions/workflows/sdk.yml/badge.svg?branch=main" alt="Tessera CI"></a>
+  <a href="#build-the-sdk"><img src="https://img.shields.io/badge/Rust-1.96-baa4ff" alt="Rust 1.96"></a>
+  <a href="#release-gates"><img src="https://img.shields.io/badge/status-development%20only-ffb477" alt="Development only"></a>
+</p>
+
+<p align="center">
+  <a href="https://quid.dance/docs/tessera/">Documentation</a> &nbsp;·&nbsp;
+  <a href="#build-the-sdk">Build</a> &nbsp;·&nbsp;
+  <a href="include/tessera.h">Native API</a> &nbsp;·&nbsp;
+  <a href="#checking-a-recovery-kit">Recovery</a> &nbsp;·&nbsp;
+  <a href="https://github.com/quiddance/tessera-protocol">Protocol</a>
+</p>
+
+---
+
+Tessera handles account registration, device access and recovery for native apps. The app owns the screens and asks the user to confirm changes. Tessera keeps the local account state, checks the provider's account history and records unfinished work so the app can resume after a disconnect.
+
+> [!IMPORTANT]
+> Development only. The default build supports one device. Enrolling another device requires an explicit preview build. There is no authorized production endpoint or SDK distribution.
+
+## Choose an integration
+
+| If you need to | Start here |
+| --- | --- |
+| Add an account to a native app | [Native adapter](#native-adapter) and [C API](include/tessera.h) |
+| Supply your own networking or storage | [Portable Rust SDK](#portable-sdk) |
+| Show progress or handle an interruption | [Operation progress and retries](#operation-progress-and-retries) |
+| Help someone regain access | [Checking a recovery kit](#checking-a-recovery-kit) |
+| Implement a provider | [Wire crate](wire/) and [protocol specification](https://github.com/quiddance/tessera-protocol) |
+
+The SDK has no browser or UI dependency. The server shares only the wire crate.
+
+## Build the SDK
+
+Use Rust 1.96. Tessera expects [Custos](https://github.com/quiddance/custos) beside its checkout. From a directory that contains neither repository, clone both and select the Custos revision used in CI.
+
+```sh
+git clone https://github.com/quiddance/custos.git
+git -C custos checkout --detach c3bd01f20d8f070acc997a362b6fd55b25ef0ab0
+git clone https://github.com/quiddance/tessera.git
+cd tessera
+cargo check --locked --workspace --no-default-features
+```
+
+This checks the portable core. To test the default native build and C interface on macOS, run the following commands in the same checkout.
 
 ~~~sh
 cargo fmt --all --check
@@ -13,7 +64,9 @@ cc -Iinclude tests/abi.c -Ltarget/release -ltessera -o target/abi
 target/abi
 ~~~
 
-The example domain is deliberately non-operational. Supply a reviewed explicit HTTPS origin at compile time. Unset or invalid origin disables the native provider. The default HTTPS client uses built-in trust roots and refuses redirects. Use Https by default. Alternate Transport implementations must enforce equivalent TLS, canonical origin, redirect, timeout, body limit and error semantics, without logging headers or bodies.
+The example domain is deliberately non-operational. Set `TESSERA_PROVIDER` to a reviewed HTTPS origin at compile time. An unset or invalid origin disables the native provider. The default `Https` transport uses built-in trust roots and refuses redirects. A custom `Transport` must enforce the same TLS, origin, redirect, timeout, body size and error policies. Keep request and response headers and bodies out of logs.
+
+The [test fixtures](tests/fixtures/) include a byte-for-byte snapshot of the version 1 vector from tessera-protocol revision `24a6119`. Compare it with [independently reproduced output](https://github.com/quiddance/tessera-protocol#check-an-implementation) before updating it. The SDK build requires no cross-repository credentials.
 
 ## Loopback development build
 

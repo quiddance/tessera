@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -16 96 96">
+  <title>Tessera</title>
+  <rect x="-16" y="-16" width="96" height="96" rx="21" fill="#171421"/>
+  <path fill="#e4fb69" d="M4 4h35v14H18v10H4zm39 0h17v24H43zM22 22h17v38H22z"/>
+  <path fill="#b09afc" d="M4 32h14v28H4zm39 0h17v28H43z"/>
+</svg>
