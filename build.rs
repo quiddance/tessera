@@ -13,6 +13,15 @@ fn main() {
             "Use the isolated pairing lab only with development TLS and preview enrollment"
         );
     }
+    println!("cargo::rerun-if-env-changed=TESSERA_DEV_FOLIO_LAB");
+    if let Some(flag) = std::env::var_os("TESSERA_DEV_FOLIO_LAB") {
+        assert!(
+            flag == "1"
+                && std::env::var_os("TESSERA_DEV_CA").is_some()
+                && std::env::var_os("TESSERA_DEV_PAIR_LAB").is_none()
+                && std::env::var_os("CARGO_FEATURE_FOLIO_PREVIEW").is_some()
+        );
+    }
     if let Some(ca) = std::env::var_os("TESSERA_DEV_CA") {
         assert_eq!(
             std::env::var("TESSERA_PROVIDER").as_deref(),

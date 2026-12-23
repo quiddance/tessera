@@ -381,6 +381,13 @@ fn rename(_: &str, _: Key, _: u64, _: &str, _: &str) -> Result<Zeroizing<Vec<u8>
 fn spawn_job<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     run: impl FnOnce() -> F + Send + 'static,
 ) -> *mut TesseraJob {
+    spawn_bounded(run, 16384)
+}
+
+fn spawn_bounded<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
+    run: impl FnOnce() -> F + Send + 'static,
+    limit: usize,
+) -> *mut TesseraJob {
     let (progress, monitor) = operation::monitor();
     let (sender, result) = mpsc::channel();
     let (cancel, stop) = oneshot::channel();
@@ -397,7 +404,7 @@ fn spawn_job<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
             let result = rt.block_on(async move {
                 let tracked = monitor.track(async move {
                     let bytes = run().await?;
-                    if bytes.is_empty() || bytes.len() > 16384 {
+                    if bytes.is_empty() || bytes.len() > limit {
                         return Err(Invalid);
                     }
                     Ok(bytes)
@@ -506,7 +513,7 @@ pub unsafe extern "C" fn tessera_poll_v1(
         {
             -7
         }
-        Ok(Ok(b)) if b.len() <= capacity && b.len() <= 16384 => {
+        Ok(Ok(b)) if b.len() <= capacity => {
             // SAFETY: checked destination capacity. Source is an SDK-owned allocation.
             unsafe { ptr::copy_nonoverlapping(b.as_ptr(), output, b.len()) };
             b.len() as i32
@@ -723,6 +730,51 @@ fn membership_versions_only_project_active_device_metadata() {
         "revision":1,"identity":encode(&chain.id),"head":encode(&chain.head),"devices":[{"id":encode(&id),"rights":7}]})
     );
     assert_eq!(membership(&chain, ZERO, true), Err(Denied));
+}
+
+#[cfg(not(all(tessera_platform, feature = "folio-preview")))]
+#[unsafe(no_mangle)]
+pub extern "C" fn tessera_folio_v1(_: *const c_char, _: *const u8, _: usize) -> *mut TesseraJob {
+    ptr::null_mut()
+}
+
+/// # Safety
+/// The native host supplies a terminated path and length readable input bytes.
+#[cfg(all(tessera_platform, feature = "folio-preview"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tessera_folio_v1(
+    database: *const c_char,
+    body: *const u8,
+    length: usize,
+) -> *mut TesseraJob {
+    const MAX: usize = 12 * 1024 * 1024;
+    if database.is_null()
+        || body.is_null()
+        || !(1..=MAX).contains(&length)
+        || tessera_capabilities_v1() == 0
+    {
+        return ptr::null_mut();
+    }
+    let Ok(path) = unsafe { CStr::from_ptr(database) }.to_str() else {
+        return ptr::null_mut();
+    };
+    let db = path.to_owned();
+    let bytes = unsafe { std::slice::from_raw_parts(body, length) }.to_vec();
+    spawn_bounded(
+        move || async move {
+            let p = ORIGIN.ok_or(Unsupported)?;
+            let req: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
+            let mut keys = credentials(&db, p)?;
+            let store = if req["op"] == "publish" {
+                store::Store::open(db.as_ref(), p, &mut keys)?
+            } else {
+                store::Store::open_existing(db.as_ref(), p, &mut keys)?
+            };
+            let mut c = client::Client::open(p, client::Https::new()?, store)?;
+            Ok(Zeroizing::new(c.folio(bytes).await?))
+        },
+        MAX,
+    )
 }
 
 #[cfg(test)]

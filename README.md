@@ -273,3 +273,19 @@ Obtain an independent security assessment, PAKE profile approval, platform failu
 ### Local Aven Web pairing lab
 
 The 13 December 2026 dedicated Aven Web preview uses the existing loopback pairing configuration with its own CA. Build against the CA from that stack and use separate disposable profiles. Never point another lab's stores at it. The macOS integration exposed an alias in the temporary Application Support path. The native store resolves the parent directory consistently for initial creation, status checks and subsequent opens. SQLite still refuses a symbolic link at the database file itself. See the parent-alias regression test in `src/store.rs`.
+
+## Folio development client
+
+The optional `folio-preview` feature exposes `Client::folio` and the native
+`tessera_folio_v1` job. Only an explicit publish may bootstrap an empty store.
+The SDK discards the initial recovery secret and records deferred recovery in
+encrypted local format 5. It can resume a pending creation. Ordinary activation
+still requires verified recovery. A deferred device cannot initiate checkout or
+pairing. Use `replacement` and `rotate` with an exported, verified kit before
+Orbit setup. The verified new generation clears the marker on the same principal.
+A lost device before that step can leave the user without recovery.
+
+The local Aven Web folio-api harness builds with TESSERA_DEV_FOLIO_LAB=1 and
+a development CA for identity.localhost on loopback port 29443. This is separate
+from the enrollment lab. The integration tests cover persisted activation,
+kit rotation, signed requests and pinned HTTPS. No production provider changed.
