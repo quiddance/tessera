@@ -40,7 +40,9 @@ impl Https {
                 "/loopback-ca.pem"
             )))
             .map_err(|_| Unsupported)?;
-            let port = if option_env!("TESSERA_DEV_PAIR_LAB").is_some() {
+            let port = if option_env!("TESSERA_DEV_FOLIO_LAB").is_some() {
+                29443
+            } else if option_env!("TESSERA_DEV_PAIR_LAB").is_some() {
                 19443
             } else {
                 18443
@@ -67,6 +69,15 @@ impl Transport for Https {
             req = req.header(k, v)
         }
         let mut response = req.send().await.map_err(|_| Offline)?;
+        #[cfg(feature = "folio-preview")]
+        if path == "/v1/folio" && response.status().as_u16() == 409 {
+            return Err(Conflict);
+        }
+        let limit = if cfg!(feature = "folio-preview") && path == "/v1/folio" {
+            12 * 1024 * 1024
+        } else {
+            800_000
+        };
         operation::http_status(
             response.status().as_u16(),
             response
@@ -76,7 +87,7 @@ impl Transport for Https {
         )?;
         let mut bytes = vec![];
         while let Some(chunk) = response.chunk().await.map_err(|_| Offline)? {
-            if bytes.len() + chunk.len() > 800_000 {
+            if bytes.len() + chunk.len() > limit {
                 return Err(Invalid);
             }
             bytes.extend_from_slice(&chunk)
@@ -380,6 +391,48 @@ impl<T: Transport> Client<T> {
         self.membership()?.devices.get(&id)?;
         self.local.as_ref()?.peers.get(&id)
     }
+    pub fn recovery_deferred(&self) -> bool {
+        self.local.as_ref().is_some_and(|l| l.deferred)
+    }
+
+    /// Explicit publication only. Never fabricate an export receipt. Drop the
+    /// initial recovery secret before persisting the pending device registration.
+    #[cfg(feature = "folio-preview")]
+    pub async fn folio(&mut self, body: Vec<u8>) -> Result<Vec<u8>> {
+        if body.is_empty() || body.len() > 12 * 1024 * 1024 {
+            return Err(Invalid);
+        }
+        let request: Value = serde_json::from_slice(&body).map_err(|_| Invalid)?;
+        let publishing = request["op"] == "publish";
+        if self.state() == State::Empty {
+            if !publishing {
+                return Err(Denied);
+            }
+            let Draft { mut local, kit } = self.prepare()?;
+            drop(kit);
+            local.deferred = true;
+            operation::stage(Stage::Storage);
+            operation::reconcile();
+            self.store.save(&local)?;
+            self.local = Some(local);
+        }
+        if let Some(l) = self.local.as_ref().filter(|l| !l.pending.is_empty()) {
+            let resuming_publish =
+                publishing && l.deferred && Event::inspect(&l.pending)?.op == "create";
+            if !resuming_publish {
+                return Err(Conflict);
+            }
+        }
+        if self.state() != State::Connected {
+            self.resume().await?;
+        }
+        self.membership()
+            .ok_or(Denied)?
+            .device(self.device().ok_or(Denied)?, 5)?;
+        self.signed_with("/v1/folio", body, self.session.as_ref().ok_or(Denied)?)
+            .await
+    }
+
     pub fn prepare(&self) -> Result<Draft> {
         if self.local.is_some() {
             return Err(Conflict);
@@ -452,6 +505,10 @@ impl<T: Transport> Client<T> {
         }
         if chain.revision != l.revision || !l.pending.is_empty() || l.checkpoint.is_none() {
             let mut next = l.clone();
+            // A verified rotation installs the first exported kit for a device-only identity.
+            if chain.generation > 1 {
+                next.deferred = false;
+            }
             next.head = chain.head;
             next.revision = chain.revision;
             if chain.devices.is_empty() {
@@ -664,6 +721,9 @@ impl<T: Transport> Client<T> {
             ServiceRequest::Portal => Stage::Portal,
             ServiceRequest::Entitlements => Stage::Entitlements,
         };
+        if self.recovery_deferred() && matches!(stage, Stage::Checkout) {
+            return Err(Denied);
+        }
         operation::expiring(
             stage,
             Expiry::Session,

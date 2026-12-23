@@ -192,7 +192,7 @@ pub struct Applicant<'a, T> {
 }
 impl<T: Transport> Client<T> {
     pub fn reserve_pairing(&self, mode: Mode) -> Result<Reservation<'_, T>> {
-        if self.state() != State::Connected {
+        if self.state() != State::Connected || self.recovery_deferred() {
             return Err(Denied);
         }
         let c = self.membership().ok_or(Denied)?;

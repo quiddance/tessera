@@ -98,6 +98,7 @@ impl Kit {
 }
 #[derive(Clone)]
 struct Local {
+    deferred: bool,
     checkpoint: Option<Chain>,
     device_name: Zeroizing<String>,
     peers: std::collections::BTreeMap<Key, DeviceInfo>,
@@ -119,6 +120,7 @@ impl Local {
     fn fresh() -> Result<Self> {
         Ok(Self {
             checkpoint: None,
+            deferred: false,
             device_name: Zeroizing::new(String::new()),
             peers: Default::default(),
             device: random()?,

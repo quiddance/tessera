@@ -252,11 +252,12 @@ impl Store {
         let format = (d.array()?, d.u8()?);
         if !matches!(
             format,
-            (Some(8), 1) | (Some(9), 2) | (Some(10), 3) | (Some(11), 4)
+            (Some(8), 1) | (Some(9), 2) | (Some(10), 3) | (Some(11), 4) | (Some(11), 5)
         ) {
             return Err(Storage);
         }
         let mut local = Local {
+            deferred: format.1 == 5,
             checkpoint: None,
             device_name: Zeroizing::new(String::new()),
             peers: Default::default(),
@@ -285,9 +286,12 @@ impl Store {
             }
             local.device_name = Zeroizing::new(name.to_owned());
         }
-        if format.1 == 4 {
-            let chain = local.checkpoint.as_ref().ok_or(Storage)?;
+        if format.1 >= 4 {
             let count = d.array()?.ok_or(Storage)?;
+            if format.1 == 5 && count == 0 && d.position() == clear.len() {
+                return Ok(Some(local));
+            }
+            let chain = local.checkpoint.as_ref().ok_or(Storage)?;
             if count == 0
                 || count >= chain.devices.len() as u64
                 || !chain.devices.contains_key(&local.device)
@@ -352,7 +356,7 @@ impl Store {
         }
         let mut e = Encoder::new(Vec::with_capacity(4096 + checkpoint.len()));
         let named = !l.device_name.is_empty();
-        let extended = !l.peers.is_empty();
+        let extended = l.deferred || !l.peers.is_empty();
         e.array(if extended {
             11
         } else if named {
@@ -361,7 +365,9 @@ impl Store {
             9
         })
         .unwrap()
-        .u8(if extended {
+        .u8(if l.deferred {
+            5
+        } else if extended {
             4
         } else if named {
             3
