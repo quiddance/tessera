@@ -285,6 +285,59 @@ pairing. Use `replacement` and `rotate` with an exported, verified kit before
 Orbit setup. The verified new generation clears the marker on the same principal.
 A lost device before that step can leave the user without recovery.
 
+### Folio ownership and recovery
+
+Opening, editing and saving a private Folio stay local. They must never invoke
+the sharing job, prepare a registration or request contact details. The host
+calls `publish` only after the owner chooses to share or explicitly retries.
+Other Folio operations use an existing store. A pending first share can reuse
+its saved device and registration even if the registration reply was lost.
+Folio requests cannot complete a pending regular enrollment or kit change.
+
+Hosts can use these messages without adding signup or recovery steps to sharing.
+
+| When | Message |
+| --- | --- |
+| First share on a device without recovery | “Keep this device to manage sharing. If you lose it or erase Aven’s data, you may lose control of this link.” |
+| Publication unconfirmed | “Sharing hasn’t finished. Retry on this device to check the link.” |
+| Saved credentials unavailable | “Aven can’t manage this link right now. Unlock the original device and try again. The link may still work for others.” |
+| Original device and credentials permanently lost before recovery setup | “You can’t manage the old link anymore. If you have a copy of this Folio, you can share it with a new link.” |
+
+Treat an unreadable key as potentially temporary. Preserve the existing store
+and never replace the owner on a failed read. A new installation, a viewer link
+or an imported `.folio` copy cannot reclaim an existing publication. Losing
+access does not revoke links. Only describe a loss as permanent when the owner
+has confirmed it and no recovery path remains.
+
+Later Orbit setup must reuse the existing store and rotate the kit after
+readback. This preserves the owner. A verified kit can restore that principal
+on a replacement device. Folio content, document keys and the publication
+journal live separately and are outside the kit. Never promise that recovering
+the principal restores those files or the ability to manage a specific link.
+
+Run `cargo test --locked --all-features recovery::folio` for the isolated SDK
+checks. They use synthetic credentials, a signed in-process relay and a temporary
+SQLite database on supported native targets. The portable subset runs with
+`cargo test --locked --no-default-features --features folio-preview recovery::folio`.
+These tests cover the client boundary. The host checks private changes in
+`FolioSharingTests.testExplicitShareOnlyAndLocalVault` and excludes account UI in
+`testPreviewKeepsAccountSettingsExcluded`.
+
+For the latter Aven test, build Tessera with `folio-preview` and
+`TESSERA_PROVIDER=https://identity.example`. Without a compiled provider the
+SDK reports the service as excluded and the test expects an inactive provider.
+The test uses no live service. The macOS debug sharing build deliberately
+isolates its database in `Aven/ManagedFolioPreview`. For continuity within a
+shipping channel both features must use the same provider, store and device
+credential namespace. Do not import preview credentials into a release.
+
+Verification basis (2026-12-25, QUI-206) — Tessera `111058d` with the tests
+in `src/tests/recovery/folio.rs`, and Aven `f6501d69` with the windowless
+sharing and editing tests. See `ManagedProvider.swift`, `FolioSharing.swift`
+and `FolioLive.swift` in Aven for the host storage and publication guards.
+
+### Local integration harness
+
 The local Aven Web folio-api harness builds with TESSERA_DEV_FOLIO_LAB=1 and
 a development CA for identity.localhost on loopback port 29443. This is separate
 from the enrollment lab. The integration tests cover persisted activation,

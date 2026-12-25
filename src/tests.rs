@@ -343,7 +343,7 @@ impl KeyStore for KeysForTest {
         Ok(())
     }
     fn load(&mut self, id: Id) -> custos::Result<SecretKey> {
-        let (stored, secret) = self.0.as_ref().unwrap();
+        let (stored, secret) = self.0.as_ref().ok_or(custos::Error::Unavailable)?;
         assert!(id == *stored);
         SecretKey::from_bytes(secret.expose())
     }
