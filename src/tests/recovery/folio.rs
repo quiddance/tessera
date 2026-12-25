@@ -115,6 +115,31 @@ fn interrupted_first_share_reuses_the_pending_device_and_registration() {
 }
 
 #[test]
+fn withdrawal_after_interrupted_registration_never_submits_the_document() {
+    const UNSHARE: &[u8] = br#"{"op":"unshare","id":"note"}"#;
+    for after_commit in [false, true] {
+        let db = Memory::default();
+        let mut keys = KeysForTest::default();
+        let relay = Relay::default();
+        relay.0.lock().unwrap().offline = !after_commit;
+        relay.0.lock().unwrap().folio.lose_registration_reply = after_commit;
+        let mut c = open(&db, &mut keys, &relay);
+        assert_eq!(run(c.folio(PUBLISH.to_vec())), Err(Offline));
+        let device = c.device().unwrap();
+        drop(c);
+
+        relay.0.lock().unwrap().offline = false;
+        let mut c = open(&db, &mut keys, &relay);
+        assert_eq!(run(c.folio(STATUS.to_vec())), Err(Conflict));
+        run(c.folio(UNSHARE.to_vec())).unwrap();
+        assert_eq!(c.device(), Some(device));
+        let h = relay.0.lock().unwrap();
+        assert_eq!(h.records.len(), 1);
+        assert_eq!(h.folio.requests, [UNSHARE]);
+    }
+}
+
+#[test]
 fn orbit_enables_verified_recovery_for_the_same_owner() {
     let db = Memory::default();
     let relay = Relay::default();

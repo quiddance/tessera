@@ -417,9 +417,12 @@ impl<T: Transport> Client<T> {
             self.local = Some(local);
         }
         if let Some(l) = self.local.as_ref().filter(|l| !l.pending.is_empty()) {
-            let resuming_publish =
-                publishing && l.deferred && Event::inspect(&l.pending)?.op == "create";
-            if !resuming_publish {
+            // A withdrawal may finish the registration staged by a first share.
+            // It submits only the withdrawal, never the abandoned publication.
+            let resuming_share = (publishing || request["op"] == "unshare")
+                && l.deferred
+                && Event::inspect(&l.pending)?.op == "create";
+            if !resuming_share {
                 return Err(Conflict);
             }
         }
