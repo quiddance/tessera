@@ -292,7 +292,12 @@ the sharing job, prepare a registration or request contact details. The host
 calls `publish` only after the owner chooses to share or explicitly retries.
 Other Folio operations use an existing store. A pending first share can reuse
 its saved device and registration even if the registration reply was lost.
-Folio requests cannot complete a pending regular enrollment or kit change.
+If the owner stops sharing before registration finishes, `unshare` can resume
+only that deferred creation and submit the withdrawal without sending a
+document. It cannot activate an empty store. Folio requests cannot complete
+a pending regular enrollment or kit change. The QUI-209 interruption cases
+in `src/tests/recovery/folio.rs` exercise registration before and after a lost
+reply using the synthetic provider (25 December 2026, base 414db79).
 
 Hosts can use these messages without adding signup or recovery steps to sharing.
 
