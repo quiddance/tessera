@@ -2,6 +2,9 @@ use super::*;
 use client::{Client, State, Transport};
 use wire::http::{Challenge, Cursor, Headers, Mutation, PAGE_SIZE, Page, Proof, cursor_proof};
 
+#[cfg(feature = "folio-preview")]
+mod folio;
+
 // No runtime or socket is needed, even with the portable feature set.
 fn run<F: Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, Waker};
@@ -44,6 +47,8 @@ struct Relay(Arc<Mutex<History>>);
 
 #[derive(Default)]
 struct History {
+    #[cfg(feature = "folio-preview")]
+    folio: folio::Exchange,
     records: Vec<Vec<u8>>,
     challenge: Option<Key>,
     reads: usize,
@@ -82,6 +87,32 @@ impl Relay {
         h.records.push(record);
     }
 }
+fn validate_request(
+    path: &str,
+    device: Key,
+    signer: Key,
+    body: &[u8],
+    headers: Headers,
+) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    wire::http::Request {
+        origin: P,
+        path,
+        token: [9; 32],
+        device,
+        body,
+    }
+    .validate(signer, now, |name| {
+        headers
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_str())
+    })?;
+    Ok(())
+}
 impl Transport for Relay {
     async fn post(
         &self,
@@ -91,6 +122,10 @@ impl Transport for Relay {
         body: Vec<u8>,
     ) -> Result<Vec<u8>> {
         assert_eq!(origin, P);
+        #[cfg(feature = "folio-preview")]
+        if path == "/v1/folio" {
+            return self.0.lock().unwrap().publish_or_read(headers, body);
+        }
         if path == "/v1/commit" {
             let mut h = self.0.lock().unwrap();
             let chain = Chain::read(P, &h.records, None)?;
@@ -98,23 +133,7 @@ impl Transport for Relay {
             let bytes = decode(&request.record)?;
             let actor = Event::inspect(&bytes)?.actor;
             let signer = chain.device(actor, 1)?.keys.sign;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-            wire::http::Request {
-                origin,
-                path,
-                token: [9; 32],
-                device: actor,
-                body: &body,
-            }
-            .validate(signer, now, |name| {
-                headers
-                    .iter()
-                    .find(|(k, _)| *k == name)
-                    .map(|(_, v)| v.as_str())
-            })?;
+            validate_request(path, actor, signer, &body, headers)?;
             if chain.next(&bytes)?.devices.is_empty() {
                 h.closing_signer = Some((actor, signer));
             }
@@ -139,6 +158,10 @@ impl Transport for Relay {
             .unwrap());
         }
         let nonce = h.challenge.take().unwrap();
+        #[cfg(feature = "folio-preview")]
+        if path == "/v1/register" {
+            return h.register(nonce, body);
+        }
         let chain = Chain::read(P, &h.records, None)?;
         match path {
             "/v1/resolve" => {
