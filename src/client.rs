@@ -69,11 +69,13 @@ impl Transport for Https {
             req = req.header(k, v)
         }
         let mut response = req.send().await.map_err(|_| Offline)?;
-        #[cfg(feature = "folio-preview")]
+        #[cfg(any(tessera_folio_distribution, feature = "folio-preview"))]
         if path == "/v1/folio" && response.status().as_u16() == 409 {
             return Err(Conflict);
         }
-        let limit = if cfg!(feature = "folio-preview") && path == "/v1/folio" {
+        let limit = if cfg!(any(tessera_folio_distribution, feature = "folio-preview"))
+            && path == "/v1/folio"
+        {
             12 * 1024 * 1024
         } else {
             800_000
@@ -397,7 +399,7 @@ impl<T: Transport> Client<T> {
 
     /// Explicit publication only. Never fabricate an export receipt. Drop the
     /// initial recovery secret before persisting the pending device registration.
-    #[cfg(feature = "folio-preview")]
+    #[cfg(any(tessera_folio_distribution, feature = "folio-preview"))]
     pub async fn folio(&mut self, body: Vec<u8>) -> Result<Vec<u8>> {
         if body.is_empty() || body.len() > 12 * 1024 * 1024 {
             return Err(Invalid);

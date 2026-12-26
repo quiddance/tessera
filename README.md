@@ -347,3 +347,19 @@ The local Aven Web folio-api harness builds with TESSERA_DEV_FOLIO_LAB=1 and
 a development CA for identity.localhost on loopback port 29443. This is separate
 from the enrollment lab. The integration tests cover persisted activation,
 kit rotation, signed requests and pinned HTTPS. No production provider changed.
+
+## Folio-only owner SDK
+
+QUI-279, 26 December 2026. Set `AVEN_FOLIO_DISTRIBUTION=1` for a native
+`cargo build --locked --release --target-dir target/folio`. Set both
+`TESSERA_PROVIDER` (owner and proof audience) and `AVEN_FOLIO_VIEWER_ORIGIN`
+(copied links) to distinct canonical HTTPS origins. No paths, ports, IP
+literals, localhost, lab trust, sync or pairing. Use the same pair on the
+service. Neither value is a secret or a runtime override. DNS ownership, TLS
+and service availability still require staging verification.
+
+The SDK publishes static origin accessors and a configuration-specific linker
+symbol. General account capabilities return zero. Only explicit publication
+can create a new owner. The Debug preview remains a separate build. Run
+`bash tests/folio-distribution.sh` on macOS with synthetic names to check the
+ABI and rejected configurations. No user data or online service is required.
