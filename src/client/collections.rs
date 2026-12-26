@@ -27,6 +27,11 @@ pub struct Opened {
 }
 
 impl<T: Transport> Client<T> {
+    /// Service-authorized membership for the collection grant extension.
+    pub fn sync_identity(&self) -> Option<(&str, Key, Key, u64)> {
+        self.service_identity(4)
+    }
+
     /// A separate installation-local storage secret, stable across membership
     /// revisions. It never travels with the collection or its key envelopes.
     pub fn sync_journal_key(&self, profile: u32, schema: &str) -> Result<Zeroizing<Key>> {

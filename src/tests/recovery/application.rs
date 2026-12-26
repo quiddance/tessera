@@ -291,3 +291,5 @@ fn missing_device_key_never_replaces_a_saved_owner() {
     drop(c);
     std::fs::remove_file(path).unwrap();
 }
+
+mod session;

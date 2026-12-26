@@ -29,12 +29,12 @@ pub trait ApplicationProtocol {
     fn enrollment(body: &[u8]) -> Result<Enrollment>;
 }
 
+fn valid_application<P: ApplicationProtocol>() -> bool {
+    (4..=7).contains(&P::REQUIRED_RIGHTS) && P::MAX_BYTES > 0 && valid_path(P::PATH)
+}
+
 pub(crate) fn application_policy<P: ApplicationProtocol>(body: &[u8]) -> Result<Enrollment> {
-    if body.is_empty()
-        || body.len() > P::MAX_BYTES
-        || !(4..=7).contains(&P::REQUIRED_RIGHTS)
-        || !valid_path(P::PATH)
-    {
+    if body.is_empty() || body.len() > P::MAX_BYTES || !valid_application::<P>() {
         return Err(Invalid);
     }
     P::enrollment(body)
@@ -417,9 +417,44 @@ impl<T: Transport> Client<T> {
         if self.state() != State::Connected {
             self.resume().await?;
         }
-        self.membership()
-            .ok_or(Denied)?
-            .device(self.device().ok_or(Denied)?, P::REQUIRED_RIGHTS)?;
+        self.send_application::<P>(body).await
+    }
+
+    /// Snapshot for a trusted application. Never resumes a session or exposes its token.
+    pub fn verified_identity<P: ApplicationProtocol>(&self) -> Option<(&str, Key, Key, u64)> {
+        if !valid_application::<P>() {
+            return None;
+        }
+        self.service_identity(P::REQUIRED_RIGHTS)
+    }
+
+    fn service_identity(&self, rights: u8) -> Option<(&str, Key, Key, u64)> {
+        if self.state() != State::Connected {
+            return None;
+        }
+        let chain = self.membership()?;
+        let device = self.device()?;
+        chain.device(device, rights).ok()?;
+        Some((&self.p, chain.id, device, chain.revision))
+    }
+
+    /// Send one existing-session operation for the principal that owns the data.
+    /// No activation, resume, retry or session change on refusal.
+    pub async fn exchange_verified<P: ApplicationProtocol>(
+        &self,
+        owner: Key,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        if application_policy::<P>(&body)? != Enrollment::Existing
+            || self.membership().is_none_or(|chain| chain.id != owner)
+        {
+            return Err(Denied);
+        }
+        self.send_application::<P>(body).await
+    }
+
+    async fn send_application<P: ApplicationProtocol>(&self, body: Vec<u8>) -> Result<Vec<u8>> {
+        self.verified_identity::<P>().ok_or(Denied)?;
         let reply = self
             .signed_with(P::PATH, body, self.session.as_ref().ok_or(Denied)?)
             .await?;
@@ -674,35 +709,6 @@ impl<T: Transport> Client<T> {
         .sign(&l.signing(), time)?;
         self.io.post(&self.p, path, headers, body).await
     }
-    /// Current service-authorized membership, without exposing a session secret.
-    #[cfg(feature = "sync-preview")]
-    pub fn sync_identity(&self) -> Option<(&str, Key, Key, u64)> {
-        let chain = self.membership()?;
-        let device = self.device()?;
-        chain.device(device, 4).ok()?;
-        (self.state() == State::Connected).then_some((&self.p, chain.id, device, chain.revision))
-    }
-
-    /// Sign only the bounded sync operation for the account that owns this outbox.
-    /// A transfer refusal must not sign the device out of unrelated services.
-    #[cfg(feature = "sync-preview")]
-    pub async fn sync_exchange(&self, owner: Key, payload: Vec<u8>) -> Result<Vec<u8>> {
-        if payload.is_empty() || payload.len() > 16384 {
-            return Err(Invalid);
-        }
-        let chain = self.membership().ok_or(Denied)?;
-        if self.state() != State::Connected || chain.id != owner {
-            return Err(Denied);
-        }
-        chain.device(self.device().ok_or(Denied)?, 4)?;
-        self.signed_with(
-            "/v1/sync-exchange",
-            payload,
-            self.session.as_ref().ok_or(Denied)?,
-        )
-        .await
-    }
-
     pub async fn service(&mut self, request: ServiceRequest) -> Result<Value> {
         if !valid_path(request.path) || !(1..=16384).contains(&request.body.len()) {
             return Err(Invalid);
