@@ -160,6 +160,14 @@ Implementation references for `src/store/desktop` reviewed 12 December 2026 incl
 
 ## Opt-in enrollment experiment
 
+Applications must use `Invitation::parse_for(origin, scheme, link, now)`
+with the same trusted scheme they supply to `desktop_link` and `join_desktop`.
+For example, a host registered as `sample-app` supplies that literal even
+when parsing an incoming invitation. Never infer a scheme from the link.
+QUI-292, 26 December 2026, retires the implicit scheme shortcut from 44632d5.
+The [existing parser fixtures](src/tests.rs) cover distinct applications,
+provider mismatches, malformed data and expiry. The wire format is unchanged.
+
 Build both peers and the isolated server with `pairing-preview`. Use a separate database and separate client directories. Preview histories contain a new signed event that older and default builds reject. The development P-256 profile and the decision to evaluate it are in the sibling protocol checkout’s `enrollment.md`. No independent approval is implied. The default library exposes unavailable stubs.
 
 An administrator reserves and publishes a session, then displays the desktop invitation or raw QR payload locally. An empty client validates the input with its pinned provider, creates a fresh keypair and submits its signed offer. The host polls only its own reservation. Once Requested, consume the handles with `Reservation::enroll` and `Applicant::authenticate`. Drive the two interactions concurrently. A desktop code is eight ASCII digits, including leading zeroes. QR carries a distinct random 32-byte secret. Never send either to the server or persist, log or copy them to the clipboard.
