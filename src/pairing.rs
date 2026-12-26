@@ -18,9 +18,6 @@ pub struct Invitation {
     pub expiry: u64,
 }
 impl Invitation {
-    pub fn parse(origin: &str, link: &str, now: u64) -> Result<Self> {
-        Self::parse_for(origin, "aven", link, now)
-    }
     pub(crate) fn prefix(origin: &str, scheme: &str) -> Result<String> {
         provider(origin)?;
         if scheme.len() > 32

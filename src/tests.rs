@@ -90,9 +90,9 @@ fn intercepted_invitation_never_authorizes() {
         encode(P.as_bytes()),
         encode(&random().unwrap())
     );
-    assert!(Invitation::parse(P, &link, 0).is_ok());
-    assert!(Invitation::parse(P, &link, 120).is_err());
-    assert!(Invitation::parse("https://other.example", &link, 0).is_err());
+    assert!(Invitation::parse_for(P, "aven", &link, 0).is_ok());
+    assert!(Invitation::parse_for(P, "aven", &link, 120).is_err());
+    assert!(Invitation::parse_for("https://other.example", "aven", &link, 0).is_err());
     assert!(Invitation::parse_for(P, "other-app", &link, 0).is_err());
     for bad in [
         link.replace(".120", ".0120"),
@@ -105,9 +105,9 @@ fn intercepted_invitation_never_authorizes() {
             encode(&ZERO)
         ),
     ] {
-        assert!(Invitation::parse(P, &bad, 0).is_err())
+        assert!(Invitation::parse_for(P, "aven", &bad, 0).is_err())
     }
-    let invitation = Invitation::parse(P, &link, 0).unwrap();
+    let invitation = Invitation::parse_for(P, "aven", &link, 0).unwrap();
     assert!(invitation.link_for(P, "https", 0).is_err());
     assert!(invitation.link_for(P, "app://evil", 0).is_err());
     let private = invitation.link_for(P, "product-app", 0).unwrap();
