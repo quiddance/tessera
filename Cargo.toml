@@ -12,6 +12,8 @@ publish = false
 crate-type = ["rlib","cdylib","staticlib"]
 
 [features]
+# The embedding cdylib provides its own three command entry points.
+host-commands = ["native"]
 sync-preview = ["tessera-wire/sync-preview"]
 mobile-credentials = ["dep:cc","dep:rustix"]
 desktop-credentials = ["dep:windows-sys", "dep:secret-service", "dep:rustix"]

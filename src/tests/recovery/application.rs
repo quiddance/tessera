@@ -173,7 +173,13 @@ fn device_only_identity_can_upgrade_to_verified_recovery() {
     assert_eq!(c.device(), Some(device));
     assert!(matches!(c.prepare(), Err(Conflict)));
     assert!(matches!(
-        run(c.service(ServiceRequest::Checkout)),
+        run(c.service(ServiceRequest {
+            path: "/v1/counter",
+            body: b"{}",
+            stage: crate::operation::Stage::ServiceAction,
+            requires_recovery: true,
+            changes_state: true,
+        })),
         Err(Denied)
     ));
     #[cfg(feature = "pairing-preview")]

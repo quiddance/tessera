@@ -246,15 +246,39 @@ Recovery I/O in `src/ffi/kit` follows the identity brief §13, the installed Dar
 
 ### Jobs and response handling
 
-See include/tessera.h. The host owns each returned job, polls serially from one task and releases once even after cancellation. Different jobs are independent. Cancellation is cooperative between I/O waits. Disk writes and committed requests cannot be undone. Refresh after interruptions. Caller owns and must discard response buffers immediately. Never log returned portal or Checkout URLs. Only user-approved absolute file paths enter the native ABI. New kit files use exclusive creation with private permissions. A kit is a bearer secret in ASCII. Cloud-backed folders, backups and copies may expose it.
+See include/tessera.h. The host owns each returned job, polls serially from one task and releases once even after cancellation. Different jobs are independent. Cancellation is cooperative between I/O waits. Disk writes and committed requests cannot be undone. Refresh after interruptions. Caller owns and must discard response buffers immediately. Never log service response data. Only user-approved absolute file paths enter the native ABI. New kit files use exclusive creation with private permissions. A kit is a bearer secret in ASCII. Cloud-backed folders, backups and copies may expose it.
 
 Use tessera_start_v2 with the existing poll and release functions. Command 0 is safe for local presence discovery in an explicitly configured provider. It opens an existing SQLite file read-only, checks the current provider namespace and reports only an empty or saved state. It never calls the OS key store, creates a database, resumes a change or requests a session. This hint grants no rights. An absent row or unused version-zero slot is empty. Storage errors must not unlock setup.
 
-In v2 command 10 accepts two empty paths to read the public provider catalog without opening credentials or local identity storage. Each offer has an amount in minor units, a three-letter currency code and a duration of 1, 3 or 12 months. The SDK rejects repeated or unknown intervals. Commands 5, 8 and 9 request monthly, quarterly and annual hosted checkout respectively. They require a current device and server authorization. Display data never grants access.
+The configured identity SDK advertises only bit 0. Unconfigured and
+service-only builds advertise zero. Registration, recovery, rotation and
+refresh return membership without contacting any optional service. The
+standalone ABI refuses commands 5, 6 and 8–10 before scheduling work.
 
-Command 7 in v2 is a subscription overview for a user opening the subscription pane. It accepts an absolute database path and empty kit path. Missing state returns empty without provisioning credentials. A saved account may open Keychain, verify membership online, persist an updated checkpoint and check entitlements. Pending signed changes return pending or pendingRecovery before any resume request. Applications must continue to use command 0 for silent local discovery. Older libraries reject command 7, so offer manual refresh in that case.
+For an optional extension, the embedding library defines the service protocol
+and validates its responses. A Rust host can use `Client::service` with a
+fixed `ServiceRequest`, including its recovery prerequisite, stage and
+possible side effects. Never derive a path from external input. The SDK
+keeps session credentials, expiry and denial handling. Authorization remains
+with the provider. The former product-specific request enum and response
+parser have moved out of the SDK.
 
-Command 3 explicitly unlocks and resumes. It can return empty, closed, recoveryRequired, pendingRecovery or pending without any membership. A saved takeover that cannot resume after denial can be retried with a kit and fresh confirmation. A conflicting takeover with a verified successor requires a new decision. Never treat an arbitrary denial as evidence of revocation. Keep both files during a pending rotation. Commands 1–6 otherwise return connected state with device, rights, generation, revision and devices (active public id and rights only), plus the service result. Treat an unavailable entitlement separately from membership. Discard prior status on cancellation or failure. Membership remains single-device until the enrollment review clears.
+For a composed native library only, enable `host-commands` in the embedding
+crate's Tessera dependency. Supply the two start symbols and the capabilities
+symbol in that crate. Delegate to `ffi::start_with_service_v1` with an optional
+`ServiceV1` operation selected by trusted Rust code. Public reads use empty
+paths and no local storage. Signed operations may add fields to the result
+after verified membership. The application must only return validated
+display data. Build the standalone SDK with the default features to export
+the normal symbols. Never combine a host extension with service-only mode.
+
+QUI-291, 26 December 2026. Based on the SDK at fc90c97. See the [native
+entry points](src/ffi.rs), [client](src/client.rs), [synthetic provider](src/tests/recovery/application.rs)
+and [C consumer](tests/abi.c) for the split and verification.
+
+Command 7 in v2 verifies an existing membership. It accepts an absolute database path and empty kit path. Missing state returns empty without provisioning credentials. A saved account may open Keychain, verify membership online, persist an updated checkpoint and optionally invoke a host service. Pending signed changes return pending or pendingRecovery before any resume request. Applications must continue to use command 0 for silent local discovery. Older libraries reject command 7, so offer manual refresh in that case.
+
+Command 3 explicitly unlocks and resumes. It can return empty, closed, recoveryRequired, pendingRecovery or pending without any membership. A saved takeover that cannot resume after denial can be retried with a kit and fresh confirmation. A conflicting takeover with a verified successor requires a new decision. Never treat an arbitrary denial as evidence of revocation. Keep both files during a pending rotation. Commands 1–4 otherwise return connected state with device, rights, generation, revision and devices (active public id and rights only), plus any configured service result. Treat an unavailable service separately from membership. Discard prior status on cancellation or failure. Membership remains single-device until the enrollment review clears.
 
 ### Private device names
 
@@ -264,7 +288,7 @@ The portable equivalent uses Store::rename_current_device and Client::current_de
 
 ### Compatibility
 
-Version 1 remains available. Its successful JSON has device, generation and rights plus either capability and active, unavailable, or url. No private key or raw recovery value crosses this ABI. New versions require new symbols. The native ABI supports macOS and opt-in Windows, Linux, iOS and Android builds. Rust clients may supply their own Custos adapter. Mobile, WASM and pairing are unqualified. No full multi-device claims.
+Version 1 remains available. Its successful JSON has device, generation and rights plus optional host fields. No private key or raw recovery value crosses this ABI. New versions require new symbols. The native ABI supports macOS and opt-in Windows, Linux, iOS and Android builds. Rust clients may supply their own Custos adapter. Mobile, WASM and pairing are unqualified. No full multi-device claims.
 
 ## Release gates
 
