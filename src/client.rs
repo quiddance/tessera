@@ -299,64 +299,15 @@ impl Draft {
         self.kit.export()
     }
 }
+/// A fixed operation defined by a trusted service adapter. This never
+/// registers an identity or retries a side effect. The provider authorizes it.
 #[derive(Clone, Copy)]
-pub enum ServiceRequest {
-    Entitlements,
-    Checkout,
-    QuarterlyCheckout,
-    AnnualCheckout,
-    Portal,
-}
-// Only display data crosses the native interface. Never pass provider IDs,
-// checkout URLs or unrelated fields through an offer.
-#[cfg(any(test, all(feature = "native", tessera_platform)))]
-pub(crate) fn subscription_offers(value: &Value) -> Result<Vec<Value>> {
-    if value.is_null() {
-        return Ok(vec![]);
-    }
-    let rows = value
-        .as_array()
-        .filter(|items| items.len() <= 3)
-        .ok_or(Invalid)?;
-    let mut result = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for row in rows {
-        let months = row["months"]
-            .as_u64()
-            .filter(|m| matches!(m, 1 | 3 | 12))
-            .ok_or(Invalid)?;
-        let amount = row["amount"]
-            .as_u64()
-            .filter(|value| (1..=99_999_999).contains(value))
-            .ok_or(Invalid)?;
-        let currency = row["currency"]
-            .as_str()
-            .filter(|code| code.len() == 3 && code.bytes().all(|b| b.is_ascii_lowercase()))
-            .ok_or(Invalid)?;
-        if !seen.insert(months) {
-            return Err(Invalid);
-        }
-        result.push(serde_json::json!({"months":months,"amount":amount,"currency":currency}));
-    }
-    Ok(result)
-}
-#[test]
-fn native_offers_are_bounded_and_minimal() {
-    let row = serde_json::json!({"months":3,"currency":"usd","amount":3000,"id":"ignored"});
-    let offers = subscription_offers(&serde_json::json!([row])).unwrap();
-    assert_eq!(
-        offers[0],
-        serde_json::json!({"months":3,"currency":"usd","amount":3000})
-    );
-    assert!(subscription_offers(&serde_json::json!([row, row])).is_err());
-    assert!(
-        subscription_offers(&serde_json::json!([{"months":4,"currency":"usd","amount":11000}]))
-            .is_err()
-    );
-}
-pub enum ServiceResponse {
-    Entitlement { capability: String, active: bool },
-    HostedUrl(String),
+pub struct ServiceRequest {
+    pub path: &'static str,
+    pub body: &'static [u8],
+    pub stage: Stage,
+    pub requires_recovery: bool,
+    pub changes_state: bool,
 }
 impl<T: Transport> Client<T> {
     pub fn open(origin: &str, io: T, mut store: Store) -> Result<Self> {
@@ -752,62 +703,31 @@ impl<T: Transport> Client<T> {
         .await
     }
 
-    pub async fn service(&mut self, request: ServiceRequest) -> Result<ServiceResponse> {
+    pub async fn service(&mut self, request: ServiceRequest) -> Result<Value> {
+        if !valid_path(request.path) || !(1..=16384).contains(&request.body.len()) {
+            return Err(Invalid);
+        }
         if self.session.as_ref().is_some_and(|s| !s.current()) {
             self.resume().await?
         }
-        if self.state() != State::Connected {
+        if self.state() != State::Connected
+            || (self.recovery_deferred() && request.requires_recovery)
+        {
             return Err(Denied);
         }
-        let stage = match request {
-            ServiceRequest::Checkout
-            | ServiceRequest::QuarterlyCheckout
-            | ServiceRequest::AnnualCheckout => Stage::Checkout,
-            ServiceRequest::Portal => Stage::Portal,
-            ServiceRequest::Entitlements => Stage::Entitlements,
-        };
-        if self.recovery_deferred() && matches!(stage, Stage::Checkout) {
-            return Err(Denied);
-        }
-        operation::expiring(
-            stage,
-            Expiry::Session,
-            self.session.as_ref().ok_or(Denied)?.deadline(),
-        );
-        if !matches!(request, ServiceRequest::Entitlements) {
+        let session = self.session.as_ref().ok_or(Denied)?;
+        operation::expiring(request.stage, Expiry::Session, session.deadline());
+        if request.changes_state {
             operation::reconcile();
         }
-        let (path, host) = match request {
-            ServiceRequest::Checkout
-            | ServiceRequest::QuarterlyCheckout
-            | ServiceRequest::AnnualCheckout => ("/v1/checkout", "https://checkout.stripe.com/"),
-            ServiceRequest::Portal => ("/v1/portal", "https://billing.stripe.com/"),
-            ServiceRequest::Entitlements => ("/v1/entitlements", ""),
-        };
-        let payload: &[u8] = match request {
-            ServiceRequest::QuarterlyCheckout => br#"{"months":3}"#,
-            ServiceRequest::AnnualCheckout => br#"{"months":12}"#,
-            _ => b"{}",
-        };
         let result = self
-            .signed_with(path, payload.to_vec(), self.session.as_ref().ok_or(Denied)?)
+            .signed_with(request.path, request.body.to_vec(), session)
             .await;
         if matches!(result, Err(Denied)) {
             self.session = None;
             self.current = None;
         }
-        let v: Value = serde_json::from_slice(&result?).map_err(|_| Invalid)?;
-        if host.is_empty() {
-            return Ok(ServiceResponse::Entitlement {
-                capability: v["capability"].as_str().ok_or(Invalid)?.to_string(),
-                active: v["active"].as_bool().ok_or(Invalid)?,
-            });
-        }
-        let url = v["url"]
-            .as_str()
-            .filter(|s| s.starts_with(host))
-            .ok_or(Invalid)?;
-        Ok(ServiceResponse::HostedUrl(url.to_owned()))
+        serde_json::from_slice(&result?).map_err(|_| Invalid)
     }
     pub fn replacement(&self) -> Result<Kit> {
         if self.state() != State::Connected {

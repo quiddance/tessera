@@ -65,10 +65,10 @@ const ORIGIN: Option<&str> = if cfg!(tessera_service_only) {
 } else {
     PROVIDER
 };
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "host-commands"), unsafe(no_mangle))]
 pub extern "C" fn tessera_capabilities_v1() -> u32 {
     if configured() && ORIGIN.is_some_and(|p| provider(p).is_ok()) {
-        3
+        1
     } else {
         0
     }
@@ -127,38 +127,66 @@ pub struct TesseraJob {
 }
 /// # Safety
 /// Paths must be valid NUL-terminated strings until this call returns.
-#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
+#[cfg_attr(
+    not(any(tessera_service_only, feature = "host-commands")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn tessera_start_v1(
     command: u32,
     database: *const c_char,
     kit: *const c_char,
 ) -> *mut TesseraJob {
     // SAFETY: paths satisfy the same requirements as start.
-    unsafe { start(command, database, kit, false) }
+    unsafe { start_with_service_v1(command, database, kit, false, None) }
 }
 /// # Safety
 /// Paths must be valid NUL-terminated strings until this call returns.
-#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
+#[cfg_attr(
+    not(any(tessera_service_only, feature = "host-commands")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn tessera_start_v2(
     command: u32,
     database: *const c_char,
     kit: *const c_char,
 ) -> *mut TesseraJob {
     // SAFETY: paths satisfy the same requirements as start.
-    unsafe { start(command, database, kit, true) }
+    unsafe { start_with_service_v1(command, database, kit, true, None) }
 }
-unsafe fn start(
+/// Optional operation selected by the embedding Rust library. Public reads
+/// cannot access credentials. Signed responses may only add fields.
+pub enum ServiceV1 {
+    Public {
+        path: &'static str,
+        project: fn(serde_json::Value) -> Result<serde_json::Value>,
+    },
+    Signed {
+        request: client::ServiceRequest,
+        project: fn(serde_json::Value) -> Result<serde_json::Value>,
+    },
+}
+
+/// Start an identity command or a trusted, fixed application operation.
+/// Standalone builds always pass None. No C caller supplies a route or callback.
+///
+/// # Safety
+/// Both paths must be valid NUL-terminated strings until this call returns.
+pub unsafe fn start_with_service_v1(
     command: u32,
     database: *const c_char,
     kit: *const c_char,
     v2: bool,
+    service: Option<ServiceV1>,
 ) -> *mut TesseraJob {
-    if tessera_capabilities_v1() == 0
-        || command > if v2 { 10 } else { 6 }
-        || (!v2 && command == 0)
-        || database.is_null()
-        || kit.is_null()
-    {
+    let accepted = match (command, &service) {
+        (0, None) | (7, None | Some(ServiceV1::Signed { .. })) => v2,
+        (1..=4, None | Some(ServiceV1::Signed { .. })) => true,
+        (5 | 6, Some(ServiceV1::Signed { .. })) => true,
+        (8 | 9, Some(ServiceV1::Signed { .. })) => v2,
+        (10, Some(ServiceV1::Public { path, .. })) => v2 && wire::http::valid_path(path),
+        _ => false,
+    };
+    if tessera_capabilities_v1() == 0 || !accepted || database.is_null() || kit.is_null() {
         return ptr::null_mut();
     }
     // SAFETY: caller supplies valid borrowed C strings. No pointer escapes the call.
@@ -175,7 +203,7 @@ unsafe fn start(
         return ptr::null_mut();
     }
     let (db, file) = (db.to_owned(), file.to_owned());
-    spawn_job(move || async move { execute(command, &db, &file, v2).await })
+    spawn_job(move || async move { execute(command, &db, &file, v2, service).await })
 }
 
 /// # Safety
@@ -544,7 +572,13 @@ pub unsafe extern "C" fn tessera_release_v1(job: *mut TesseraJob) {
     }
 }
 #[cfg(not(tessera_platform))]
-async fn execute(_: u32, _: &str, _: &str, _: bool) -> Result<Zeroizing<Vec<u8>>> {
+async fn execute(
+    _: u32,
+    _: &str,
+    _: &str,
+    _: bool,
+    _: Option<ServiceV1>,
+) -> Result<Zeroizing<Vec<u8>>> {
     Err(Unsupported)
 }
 #[cfg(tessera_platform)]
@@ -571,25 +605,31 @@ fn membership(chain: &Chain, device: Key, v2: bool) -> Result<serde_json::Value>
     Ok(v)
 }
 #[cfg(tessera_platform)]
-async fn execute(op: u32, db: &str, file: &str, v2: bool) -> Result<Zeroizing<Vec<u8>>> {
-    use client::{Client, Https, ServiceRequest as Req, ServiceResponse as Res, State};
+async fn execute(
+    op: u32,
+    db: &str,
+    file: &str,
+    v2: bool,
+    service: Option<ServiceV1>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    use client::{Client, Https, State};
     use serde_json::json;
     let p = ORIGIN.ok_or(Unsupported)?;
-    if v2 && op == 10 {
+    if let Some(ServiceV1::Public { path, project }) = service {
         use client::Transport;
-        operation::stage(Stage::Entitlements);
+        operation::stage(Stage::ServiceRead);
         let bytes = Https::new()?
             .post(
                 p,
-                "/v1/offers",
+                path,
                 vec![("content-type", "application/json".into())],
                 b"{}".to_vec(),
             )
             .await?;
         let result: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
-        let offers = client::subscription_offers(&result["offers"])?;
+        let projected = project(result)?;
         return Ok(Zeroizing::new(
-            serde_json::to_vec(&offers).map_err(|_| Invalid)?,
+            serde_json::to_vec(&projected).map_err(|_| Invalid)?,
         ));
     }
     operation::stage(Stage::Storage);
@@ -684,23 +724,22 @@ async fn execute(op: u32, db: &str, file: &str, v2: bool) -> Result<Zeroizing<Ve
             }
         }
     }
+    let Some(ServiceV1::Signed { request, project }) = service else {
+        return Ok(Zeroizing::new(serde_json::to_vec(&v).map_err(|_| Invalid)?));
+    };
     if v2 && op <= 4 && chain.device(device, 4).is_err() {
         v["unavailable"] = json!(true);
         return Ok(Zeroizing::new(serde_json::to_vec(&v).map_err(|_| Invalid)?));
     }
-    let request = match op {
-        5 => Req::Checkout,
-        8 => Req::QuarterlyCheckout,
-        9 => Req::AnnualCheckout,
-        6 => Req::Portal,
-        _ => Req::Entitlements,
-    };
-    match c.service(request).await {
-        Ok(Res::Entitlement { capability, active }) => {
-            v["capability"] = json!(capability);
-            v["active"] = json!(active);
+    match c.service(request).await.and_then(project) {
+        Ok(fields) => {
+            for (key, value) in fields.as_object().ok_or(Invalid)? {
+                if v.get(key).is_some() {
+                    return Err(Invalid);
+                }
+                v[key] = value.clone();
+            }
         }
-        Ok(Res::HostedUrl(url)) => v["url"] = json!(url),
         Err(Denied) if v2 => return Err(Denied),
         Err(e) if op <= 4 => {
             operation::partial(&e);
@@ -833,9 +872,9 @@ mod job_tests {
 
     #[cfg(tessera_platform)]
     #[test]
-    fn usable_membership_does_not_hide_throttled_entitlements() {
+    fn usable_membership_does_not_hide_throttled_service_reads() {
         let (p, job) = operation::observe(async {
-            operation::stage(Stage::Entitlements);
+            operation::stage(Stage::ServiceRead);
             let err = operation::http_status(429, Some("90")).unwrap_err();
             operation::partial(&err);
             Ok(())

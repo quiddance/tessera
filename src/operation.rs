@@ -20,9 +20,9 @@ pub enum Stage {
     Register = 6,
     Takeover = 7,
     Commit = 8,
-    Entitlements = 9,
-    Checkout = 10,
-    Portal = 11,
+    ServiceRead = 9,
+    ServiceAction = 10,
+    ServiceManagement = 11,
     Rename = 12,
     Pairing = 13,
 }
@@ -127,7 +127,7 @@ impl State {
             Error::Offline
                 if matches!(
                     self.view.stage,
-                    Stage::Membership | Stage::RecoveryHistory | Stage::Entitlements
+                    Stage::Membership | Stage::RecoveryHistory | Stage::ServiceRead
                 ) =>
             {
                 Action::RetryRead

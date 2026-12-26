@@ -4,7 +4,7 @@ import Foundation
 // Exercise only an absent database. No keychain or network access.
 let path = FileManager.default.temporaryDirectory
     .appendingPathComponent(UUID().uuidString).appendingPathExtension("sqlite").path
-precondition(tessera_capabilities_v1() == 3)
+precondition(tessera_capabilities_v1() == 1)
 precondition(tessera_manage_v1(0, path, "", "", "", 0) == nil)
 guard let job = tessera_start_v2(0, path, "") else { fatalError("Missing native provider") }
 defer { tessera_release_v1(job) }

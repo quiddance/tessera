@@ -5,7 +5,8 @@ fn main() {
         assert!(mode == "1" && cfg!(feature = "native"));
         assert!(
             std::env::var_os("CARGO_FEATURE_PAIRING_PREVIEW").is_none()
-                && std::env::var_os("CARGO_FEATURE_SYNC_PREVIEW").is_none(),
+                && std::env::var_os("CARGO_FEATURE_SYNC_PREVIEW").is_none()
+                && std::env::var_os("CARGO_FEATURE_HOST_COMMANDS").is_none(),
             "incompatible service features"
         );
         println!("cargo::rustc-cfg=tessera_service_only");

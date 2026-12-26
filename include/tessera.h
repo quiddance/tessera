@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 typedef struct TesseraJob TesseraJob;
-/* No I/O. Bit 0 identity, bit 1 hosted billing. */
+/* No I/O. Bit 0 identity. Bit 1 is reserved for a host billing extension. */
 uint32_t tessera_capabilities_v1(void);
 /* Preview only. Zero if the platform or enrollment feature is absent. */
 uint32_t tessera_pair_available_v1(void);
@@ -42,16 +42,14 @@ int32_t tessera_pair_notice_v1(TesseraJob *job, uint8_t output[512], size_t *len
    Zero on acceptance. Refresh after a paired result or uncertain commit. */
 int32_t tessera_pair_reply_v1(TesseraJob *job, uint32_t kind, const uint8_t *data, size_t length);
 /* 1 activate and save, 2 restore and revoke, 3 refresh, 4 rotate and save,
-   5 checkout, 6 portal. Paths are borrowed UTF-8 C strings, copied on entry.
+   5 and 6 are reserved for a host extension. Paths are borrowed UTF-8 C strings, copied on entry.
    Pass an empty kit path for commands without a file. Null means refused. */
 TesseraJob *tessera_start_v1(uint32_t command, const char *database, const char *kit);
 /* V2 adds 0 for read-only local presence without keys or network. Use an
    empty kit path. Explicit refresh (3) can resume pending work. Command 7
-   verifies a saved account online but never submits pending work. Commands
-   8 and 9 start quarterly and annual checkout. Command 5 selects monthly.
-   Command 10 requests public pricing without storage or identity. Pass two
-   empty paths. Returns a JSON array of months, currency and amount. See README
-   for status and device fields. Use the same v1 poll and release functions. */
+   verifies a saved account online but never submits pending work.
+   Only a host extension can provide commands 5, 6, 8, 9 and 10.
+   See README for status and device fields. Use the same v1 poll and release functions. */
 TesseraJob *tessera_start_v2(uint32_t command, const char *database, const char *kit);
 /* Explicit online verification only. Use the real provider database path even
    on a fresh installation. No local writes, session issuance or device changes.
@@ -90,8 +88,10 @@ typedef struct TesseraJobStatusV1 {
 enum TesseraStageV1 {
     TESSERA_STARTING=0, TESSERA_STORAGE=1, TESSERA_READ_KIT=2, TESSERA_SAVE_KIT=3,
     TESSERA_RECOVERY_HISTORY=4, TESSERA_MEMBERSHIP=5, TESSERA_REGISTER=6,
-    TESSERA_TAKEOVER=7, TESSERA_COMMIT=8, TESSERA_ENTITLEMENTS=9,
-    TESSERA_CHECKOUT=10, TESSERA_PORTAL=11, TESSERA_RENAME=12, TESSERA_PAIRING=13
+    TESSERA_TAKEOVER=7, TESSERA_COMMIT=8, TESSERA_SERVICE_READ=9,
+    TESSERA_SERVICE_ACTION=10, TESSERA_SERVICE_MANAGEMENT=11,
+    /* Legacy names for existing native clients. */
+    TESSERA_ENTITLEMENTS=9, TESSERA_CHECKOUT=10, TESSERA_PORTAL=11, TESSERA_RENAME=12, TESSERA_PAIRING=13
 };
 enum TesseraOutcomeV1 {
     TESSERA_RUNNING=0, TESSERA_COMPLETE=1, TESSERA_FAILED=2,

@@ -51,7 +51,9 @@ int main(int argc, char **argv) {
     _Static_assert(sizeof(TesseraJobStatusV1) == 32, "status layout");
     assert(tessera_job_status_v1(NULL, NULL) == -1);
     tessera_cancel_v1(NULL);
-    assert(tessera_capabilities_v1() == 3);
+    assert(tessera_capabilities_v1() == 1);
+    assert(!tessera_start_v2(5, "/absent", ""));
+    assert(!tessera_start_v2(10, "", ""));
     assert(tessera_start_v1(255, "", "") == NULL);
     assert(tessera_start_v1(1, NULL, NULL) == NULL);
     assert(tessera_poll_v1(NULL, NULL, 0) == -1);
