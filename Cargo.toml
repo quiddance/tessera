@@ -54,4 +54,5 @@ secret-service = {version="6", optional=true, features=["crypto-rust"]}
 rustix={version="1",features=["fs"],optional=true}
 
 [build-dependencies]
+tessera-wire = {path="wire"}
 cc={version="1",optional=true}
