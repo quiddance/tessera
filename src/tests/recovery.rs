@@ -2,8 +2,7 @@ use super::*;
 use client::{Client, State, Transport};
 use wire::http::{Challenge, Cursor, Headers, Mutation, PAGE_SIZE, Page, Proof, cursor_proof};
 
-#[cfg(feature = "folio-preview")]
-mod folio;
+mod application;
 
 // No runtime or socket is needed, even with the portable feature set.
 fn run<F: Future>(future: F) -> F::Output {
@@ -47,8 +46,7 @@ struct Relay(Arc<Mutex<History>>);
 
 #[derive(Default)]
 struct History {
-    #[cfg(feature = "folio-preview")]
-    folio: folio::Exchange,
+    counter: application::Exchange,
     records: Vec<Vec<u8>>,
     challenge: Option<Key>,
     reads: usize,
@@ -122,9 +120,8 @@ impl Transport for Relay {
         body: Vec<u8>,
     ) -> Result<Vec<u8>> {
         assert_eq!(origin, P);
-        #[cfg(feature = "folio-preview")]
-        if path == "/v1/folio" {
-            return self.0.lock().unwrap().publish_or_read(headers, body);
+        if path == "/v1/counter" {
+            return self.0.lock().unwrap().record_request(headers, body);
         }
         if path == "/v1/commit" {
             let mut h = self.0.lock().unwrap();
@@ -158,7 +155,6 @@ impl Transport for Relay {
             .unwrap());
         }
         let nonce = h.challenge.take().unwrap();
-        #[cfg(feature = "folio-preview")]
         if path == "/v1/register" {
             return h.register(nonce, body);
         }

@@ -1,39 +1,14 @@
 fn main() {
-    println!("cargo::rerun-if-env-changed=AVEN_FOLIO_VIEWER_ORIGIN");
-    println!("cargo::rerun-if-env-changed=AVEN_FOLIO_SHARING");
-    println!("cargo::rustc-check-cfg=cfg(tessera_folio_distribution)");
-    println!("cargo::rerun-if-env-changed=AVEN_FOLIO_DISTRIBUTION");
-    if let Some(mode) = std::env::var_os("AVEN_FOLIO_DISTRIBUTION") {
+    println!("cargo::rustc-check-cfg=cfg(tessera_service_only)");
+    println!("cargo::rerun-if-env-changed=TESSERA_SERVICE_ONLY");
+    if let Some(mode) = std::env::var_os("TESSERA_SERVICE_ONLY") {
+        assert!(mode == "1" && cfg!(feature = "native"));
         assert!(
-            mode == "1" && cfg!(feature = "native"),
-            "Expected native Folio distribution mode"
+            std::env::var_os("CARGO_FEATURE_PAIRING_PREVIEW").is_none()
+                && std::env::var_os("CARGO_FEATURE_SYNC_PREVIEW").is_none(),
+            "incompatible service features"
         );
-        println!("cargo::rustc-cfg=tessera_folio_distribution");
-        for name in [
-            "AVEN_FOLIO_SHARING",
-            "TESSERA_DEV_CA",
-            "TESSERA_DEV_FOLIO_LAB",
-            "TESSERA_DEV_PAIR_LAB",
-            "CARGO_FEATURE_PAIRING_PREVIEW",
-            "CARGO_FEATURE_SYNC_PREVIEW",
-        ] {
-            assert!(
-                std::env::var_os(name).is_none(),
-                "{name} incompatible with Folio distribution"
-            );
-        }
-        let origins = tessera_wire::FolioOrigins::new(
-            &std::env::var("TESSERA_PROVIDER").expect("Missing owner origin"),
-            &std::env::var("AVEN_FOLIO_VIEWER_ORIGIN").expect("Missing viewer origin"),
-        )
-        .expect("Expected separate HTTPS Folio origins");
-        // Require the consumer to link the exact origin pair it requested.
-        let contract = format!("{}\n{}", origins.owner(), origins.viewer());
-        let digest: String = tessera_wire::hash(contract.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        println!("cargo::rustc-env=FOLIO_CONFIG_SYMBOL=tessera_folio_config_{digest}");
+        println!("cargo::rustc-cfg=tessera_service_only");
     }
     println!("cargo::rustc-check-cfg=cfg(tessera_platform)");
     println!("cargo::rustc-check-cfg=cfg(tessera_local_tls)");
@@ -49,13 +24,13 @@ fn main() {
             "Use the isolated pairing lab only with development TLS and preview enrollment"
         );
     }
-    println!("cargo::rerun-if-env-changed=TESSERA_DEV_FOLIO_LAB");
-    if let Some(flag) = std::env::var_os("TESSERA_DEV_FOLIO_LAB") {
+    println!("cargo::rerun-if-env-changed=TESSERA_DEV_PORT");
+    if let Ok(port) = std::env::var("TESSERA_DEV_PORT") {
         assert!(
-            flag == "1"
+            port.parse::<u16>().is_ok_and(|v| v != 0)
                 && std::env::var_os("TESSERA_DEV_CA").is_some()
-                && std::env::var_os("TESSERA_DEV_PAIR_LAB").is_none()
-                && std::env::var_os("CARGO_FEATURE_FOLIO_PREVIEW").is_some()
+                && std::env::var_os("TESSERA_DEV_PAIR_LAB").is_none(),
+            "Development ports require isolated loopback TLS"
         );
     }
     if let Some(ca) = std::env::var_os("TESSERA_DEV_CA") {

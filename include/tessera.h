@@ -6,12 +6,6 @@
 extern "C" {
 #endif
 typedef struct TesseraJob TesseraJob;
-/* Only defined by a folio-distribution SDK. Static UTF-8, never free. */
-const char *tessera_folio_owner_origin_v1(void);
-const char *tessera_folio_viewer_origin_v1(void);
-/* Folio SDK only. Borrowed request bytes copied before returning.
-   Poll with a 12 MiB buffer. Only explicit publish may register an empty device. */
-TesseraJob *tessera_folio_v1(const char *database, const uint8_t *body, size_t length);
 /* No I/O. Bit 0 identity, bit 1 hosted billing. */
 uint32_t tessera_capabilities_v1(void);
 /* Preview only. Zero if the platform or enrollment feature is absent. */

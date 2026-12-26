@@ -31,15 +31,16 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 pub type Headers = Vec<(&'static str, String)>;
+pub fn valid_path(path: &str) -> bool {
+    path.starts_with("/v1/")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'1' || b == b'/' || b == b'-')
+}
 impl Request<'_> {
     fn base(&self, time: u64, nonce: Key) -> Result<(Headers, String)> {
         let host = provider(self.origin)?;
-        if !self.path.starts_with("/v1/")
-            || !self
-                .path
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b == b'1' || b == b'/' || b == b'-')
-        {
+        if !valid_path(self.path) {
             return Err(Invalid);
         }
         let params = format!(
