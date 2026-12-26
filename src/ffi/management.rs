@@ -3,7 +3,7 @@ use super::*;
 /// # Safety
 /// All four strings must be valid NUL-terminated UTF-8 until return.
 /// The host must obtain explicit confirmation of this exact action and head.
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub unsafe extern "C" fn tessera_manage_v1(
     action: u32,
     database: *const c_char,

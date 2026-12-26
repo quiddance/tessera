@@ -16,7 +16,7 @@ pub(crate) mod management;
 pub use management::tessera_manage_v1;
 
 #[cfg(not(tessera_platform))]
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub extern "C" fn tessera_manage_v1(
     _: u32,
     _: *const c_char,
@@ -59,32 +59,12 @@ fn credentials(_db: &str, _origin: &str) -> Result<impl custos::KeyStore + use<>
     .map_err(|_| Storage);
 }
 
-const FOLIO_ORIGIN: Option<&str> = option_env!("TESSERA_PROVIDER");
-// Account operations are unavailable even when the Folio owner is configured.
-const ORIGIN: Option<&str> = if cfg!(tessera_folio_distribution) {
+const PROVIDER: Option<&str> = option_env!("TESSERA_PROVIDER");
+const ORIGIN: Option<&str> = if cfg!(tessera_service_only) {
     None
 } else {
-    FOLIO_ORIGIN
+    PROVIDER
 };
-
-#[cfg(all(tessera_folio_distribution, tessera_platform))]
-#[unsafe(export_name = env!("FOLIO_CONFIG_SYMBOL"))]
-pub extern "C" fn folio_config_marker() {}
-
-#[cfg(all(tessera_folio_distribution, tessera_platform))]
-#[unsafe(no_mangle)]
-pub extern "C" fn tessera_folio_owner_origin_v1() -> *const c_char {
-    concat!(env!("TESSERA_PROVIDER"), "\0").as_ptr().cast()
-}
-
-#[cfg(all(tessera_folio_distribution, tessera_platform))]
-#[unsafe(no_mangle)]
-pub extern "C" fn tessera_folio_viewer_origin_v1() -> *const c_char {
-    concat!(env!("AVEN_FOLIO_VIEWER_ORIGIN"), "\0")
-        .as_ptr()
-        .cast()
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn tessera_capabilities_v1() -> u32 {
     if configured() && ORIGIN.is_some_and(|p| provider(p).is_ok()) {
@@ -97,14 +77,14 @@ pub extern "C" fn tessera_capabilities_v1() -> u32 {
 mod pair;
 #[cfg(all(feature = "pairing-preview", tessera_platform))]
 pub use pair::*;
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub extern "C" fn tessera_pair_available_v1() -> u32 {
     u32::from(
         cfg!(all(feature = "pairing-preview", tessera_platform)) && tessera_capabilities_v1() != 0,
     )
 }
 #[cfg(not(all(feature = "pairing-preview", tessera_platform)))]
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub extern "C" fn tessera_pair_v2(
     _: u32,
     _: *const c_char,
@@ -118,7 +98,7 @@ pub extern "C" fn tessera_pair_v2(
     ptr::null_mut()
 }
 #[cfg(not(all(feature = "pairing-preview", tessera_platform)))]
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub extern "C" fn tessera_pair_v1(
     _: u32,
     _: *const c_char,
@@ -129,12 +109,12 @@ pub extern "C" fn tessera_pair_v1(
     ptr::null_mut()
 }
 #[cfg(not(all(feature = "pairing-preview", tessera_platform)))]
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub extern "C" fn tessera_pair_notice_v1(_: *mut TesseraJob, _: *mut u8, _: *mut usize) -> i32 {
     -1
 }
 #[cfg(not(all(feature = "pairing-preview", tessera_platform)))]
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub extern "C" fn tessera_pair_reply_v1(_: *mut TesseraJob, _: u32, _: *const u8, _: usize) -> i32 {
     -1
 }
@@ -147,7 +127,7 @@ pub struct TesseraJob {
 }
 /// # Safety
 /// Paths must be valid NUL-terminated strings until this call returns.
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub unsafe extern "C" fn tessera_start_v1(
     command: u32,
     database: *const c_char,
@@ -158,7 +138,7 @@ pub unsafe extern "C" fn tessera_start_v1(
 }
 /// # Safety
 /// Paths must be valid NUL-terminated strings until this call returns.
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub unsafe extern "C" fn tessera_start_v2(
     command: u32,
     database: *const c_char,
@@ -200,7 +180,7 @@ unsafe fn start(
 
 /// # Safety
 /// Both borrowed strings must be NUL-terminated UTF-8 until return.
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub unsafe extern "C" fn tessera_preview_recovery_v1(
     database: *const c_char,
     kit: *const c_char,
@@ -211,7 +191,7 @@ pub unsafe extern "C" fn tessera_preview_recovery_v1(
 
 /// # Safety
 /// All three borrowed strings must be NUL-terminated UTF-8 until return.
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub unsafe extern "C" fn tessera_recover_confirmed_v1(
     database: *const c_char,
     kit: *const c_char,
@@ -236,7 +216,7 @@ pub unsafe extern "C" fn tessera_recover_confirmed_v1(
 /// Resume only a previously authorized, durable pending takeover.
 /// # Safety
 /// Both borrowed paths must be NUL-terminated UTF-8 until return.
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub unsafe extern "C" fn tessera_resume_recovery_v1(
     database: *const c_char,
     kit: *const c_char,
@@ -349,7 +329,7 @@ pub(crate) async fn recovery_result(
 
 /// # Safety
 /// All strings must be valid NUL-terminated UTF-8 until this call returns.
-#[cfg_attr(not(tessera_folio_distribution), unsafe(no_mangle))]
+#[cfg_attr(not(tessera_service_only), unsafe(no_mangle))]
 pub unsafe extern "C" fn tessera_rename_device_v1(
     database: *const c_char,
     device: *const c_char,
@@ -757,33 +737,22 @@ fn membership_versions_only_project_active_device_metadata() {
     assert_eq!(membership(&chain, ZERO, true), Err(Denied));
 }
 
-#[cfg(not(all(
-    tessera_platform,
-    any(tessera_folio_distribution, feature = "folio-preview")
-)))]
-#[unsafe(no_mangle)]
-pub extern "C" fn tessera_folio_v1(_: *const c_char, _: *const u8, _: usize) -> *mut TesseraJob {
-    ptr::null_mut()
-}
-
+/// Start a bounded job for a protocol chosen by the embedding library.
+/// No C entry point accepts an arbitrary path, identity or enrollment policy.
+///
 /// # Safety
-/// The native host supplies a terminated path and length readable input bytes.
-#[cfg(all(
-    tessera_platform,
-    any(tessera_folio_distribution, feature = "folio-preview")
-))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tessera_folio_v1(
+/// The host supplies a terminated UTF-8 database path and length readable bytes.
+#[cfg(tessera_platform)]
+pub unsafe fn start_application<P: client::ApplicationProtocol>(
     database: *const c_char,
     body: *const u8,
     length: usize,
 ) -> *mut TesseraJob {
-    const MAX: usize = 12 * 1024 * 1024;
     if database.is_null()
         || body.is_null()
-        || !(1..=MAX).contains(&length)
+        || !(1..=P::MAX_BYTES).contains(&length)
         || !configured()
-        || FOLIO_ORIGIN.is_none_or(|p| provider(p).is_err())
+        || PROVIDER.is_none_or(|p| provider(p).is_err())
     {
         return ptr::null_mut();
     }
@@ -794,18 +763,20 @@ pub unsafe extern "C" fn tessera_folio_v1(
     let bytes = unsafe { std::slice::from_raw_parts(body, length) }.to_vec();
     spawn_bounded(
         move || async move {
-            let p = FOLIO_ORIGIN.ok_or(Unsupported)?;
-            let req: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
+            let p = PROVIDER.ok_or(Unsupported)?;
+            let enrollment = client::application_policy::<P>(&bytes)?;
             let mut keys = credentials(&db, p)?;
-            let store = if req["op"] == "publish" {
+            let store = if enrollment == client::Enrollment::CreateIfMissing {
                 store::Store::open(db.as_ref(), p, &mut keys)?
             } else {
                 store::Store::open_existing(db.as_ref(), p, &mut keys)?
             };
-            let mut c = client::Client::open(p, client::Https::new()?, store)?;
-            Ok(Zeroizing::new(c.folio(bytes).await?))
+            let mut c = client::Client::open(p, client::Https::for_application::<P>()?, store)?;
+            Ok(Zeroizing::new(
+                c.exchange_checked::<P>(bytes, enrollment).await?,
+            ))
         },
-        MAX,
+        P::MAX_BYTES,
     )
 }
 

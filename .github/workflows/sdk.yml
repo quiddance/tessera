@@ -29,7 +29,7 @@ jobs:
           target/abi
           swiftc -I include -L target/release -ltessera tests/consumer.swift -o target/consumer
           target/consumer
-          bash tests/folio-distribution.sh
+          TESSERA_SERVICE_ONLY=1 TESSERA_PROVIDER=https://device.example cargo check --locked --lib
 
       - name: Type-check portable Rust core on desktop and mobile targets
         working-directory: tessera

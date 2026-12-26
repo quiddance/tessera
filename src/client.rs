@@ -11,6 +11,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use store::Store;
 use tessera_wire::http::*;
 
+/// Registration policy supplied by a trusted application protocol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Enrollment {
+    Existing,
+    ResumePending,
+    CreateIfMissing,
+}
+
+/// Implement in the consumer. PATH must be an application-owned endpoint
+/// accepted by the wire format. Validate the exact bytes that will be signed.
+pub trait ApplicationProtocol {
+    const PATH: &'static str;
+    const MAX_BYTES: usize;
+    /// Required device capabilities, including the service permission (4).
+    const REQUIRED_RIGHTS: u8;
+    fn enrollment(body: &[u8]) -> Result<Enrollment>;
+}
+
+pub(crate) fn application_policy<P: ApplicationProtocol>(body: &[u8]) -> Result<Enrollment> {
+    if body.is_empty()
+        || body.len() > P::MAX_BYTES
+        || !(4..=7).contains(&P::REQUIRED_RIGHTS)
+        || !valid_path(P::PATH)
+    {
+        return Err(Invalid);
+    }
+    P::enrollment(body)
+}
+
 /// Trusted host transport. Use HTTPS with verified TLS 1.3 and no redirects. Never log headers or bodies.
 pub trait Transport {
     fn post(
@@ -22,9 +51,14 @@ pub trait Transport {
     ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send;
 }
 #[cfg(feature = "native")]
-pub struct Https(reqwest::Client);
+pub struct Https(reqwest::Client, Option<(&'static str, usize)>);
 #[cfg(feature = "native")]
 impl Https {
+    pub fn for_application<P: ApplicationProtocol>() -> Result<Self> {
+        let mut transport = Self::new()?;
+        transport.1 = Some((P::PATH, P::MAX_BYTES));
+        Ok(transport)
+    }
     pub fn new() -> Result<Self> {
         let builder = reqwest::Client::builder()
             .https_only(true)
@@ -40,8 +74,8 @@ impl Https {
                 "/loopback-ca.pem"
             )))
             .map_err(|_| Unsupported)?;
-            let port = if option_env!("TESSERA_DEV_FOLIO_LAB").is_some() {
-                29443
+            let port = if let Some(port) = option_env!("TESSERA_DEV_PORT") {
+                port.parse().map_err(|_| Invalid)?
             } else if option_env!("TESSERA_DEV_PAIR_LAB").is_some() {
                 19443
             } else {
@@ -54,7 +88,7 @@ impl Https {
                 .resolve("identity.localhost", ([127, 0, 0, 1], port).into())
         };
         let c = builder.build().map_err(|_| Offline)?;
-        Ok(Self(c))
+        Ok(Self(c, None))
     }
 }
 #[cfg(feature = "native")]
@@ -69,16 +103,14 @@ impl Transport for Https {
             req = req.header(k, v)
         }
         let mut response = req.send().await.map_err(|_| Offline)?;
-        #[cfg(any(tessera_folio_distribution, feature = "folio-preview"))]
-        if path == "/v1/folio" && response.status().as_u16() == 409 {
-            return Err(Conflict);
-        }
-        let limit = if cfg!(any(tessera_folio_distribution, feature = "folio-preview"))
-            && path == "/v1/folio"
-        {
-            12 * 1024 * 1024
-        } else {
-            800_000
+        let limit = match self.1 {
+            Some((endpoint, limit)) if endpoint == path => {
+                if response.status().as_u16() == 409 {
+                    return Err(Conflict);
+                }
+                limit
+            }
+            _ => 800_000,
         };
         operation::http_status(
             response.status().as_u16(),
@@ -397,17 +429,20 @@ impl<T: Transport> Client<T> {
         self.local.as_ref().is_some_and(|l| l.deferred)
     }
 
-    /// Explicit publication only. Never fabricate an export receipt. Drop the
-    /// initial recovery secret before persisting the pending device registration.
-    #[cfg(any(tessera_folio_distribution, feature = "folio-preview"))]
-    pub async fn folio(&mut self, body: Vec<u8>) -> Result<Vec<u8>> {
-        if body.is_empty() || body.len() > 12 * 1024 * 1024 {
-            return Err(Invalid);
-        }
-        let request: Value = serde_json::from_slice(&body).map_err(|_| Invalid)?;
-        let publishing = request["op"] == "publish";
+    /// Send an application-defined request using the current device. Registration
+    /// is never inferred from the payload by the identity library.
+    pub async fn exchange<P: ApplicationProtocol>(&mut self, body: Vec<u8>) -> Result<Vec<u8>> {
+        let enrollment = application_policy::<P>(&body)?;
+        self.exchange_checked::<P>(body, enrollment).await
+    }
+
+    pub(crate) async fn exchange_checked<P: ApplicationProtocol>(
+        &mut self,
+        body: Vec<u8>,
+        enrollment: Enrollment,
+    ) -> Result<Vec<u8>> {
         if self.state() == State::Empty {
-            if !publishing {
+            if enrollment != Enrollment::CreateIfMissing {
                 return Err(Denied);
             }
             let Draft { mut local, kit } = self.prepare()?;
@@ -419,12 +454,12 @@ impl<T: Transport> Client<T> {
             self.local = Some(local);
         }
         if let Some(l) = self.local.as_ref().filter(|l| !l.pending.is_empty()) {
-            // A withdrawal may finish the registration staged by a first share.
-            // It submits only the withdrawal, never the abandoned publication.
-            let resuming_share = (publishing || request["op"] == "unshare")
+            // Only resume device-only creation. Never complete unrelated pending
+            // changes or replay an earlier application request.
+            let resuming = enrollment != Enrollment::Existing
                 && l.deferred
                 && Event::inspect(&l.pending)?.op == "create";
-            if !resuming_share {
+            if !resuming {
                 return Err(Conflict);
             }
         }
@@ -433,9 +468,14 @@ impl<T: Transport> Client<T> {
         }
         self.membership()
             .ok_or(Denied)?
-            .device(self.device().ok_or(Denied)?, 5)?;
-        self.signed_with("/v1/folio", body, self.session.as_ref().ok_or(Denied)?)
-            .await
+            .device(self.device().ok_or(Denied)?, P::REQUIRED_RIGHTS)?;
+        let reply = self
+            .signed_with(P::PATH, body, self.session.as_ref().ok_or(Denied)?)
+            .await?;
+        if reply.len() > P::MAX_BYTES {
+            return Err(Invalid);
+        }
+        Ok(reply)
     }
 
     pub fn prepare(&self) -> Result<Draft> {

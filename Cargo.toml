@@ -12,7 +12,6 @@ publish = false
 crate-type = ["rlib","cdylib","staticlib"]
 
 [features]
-folio-preview = []
 sync-preview = ["tessera-wire/sync-preview"]
 mobile-credentials = ["dep:cc","dep:rustix"]
 desktop-credentials = ["dep:windows-sys", "dep:secret-service", "dep:rustix"]
@@ -54,5 +53,4 @@ secret-service = {version="6", optional=true, features=["crypto-rust"]}
 rustix={version="1",features=["fs"],optional=true}
 
 [build-dependencies]
-tessera-wire = {path="wire"}
 cc={version="1",optional=true}

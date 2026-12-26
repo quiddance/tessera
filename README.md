@@ -274,92 +274,23 @@ Obtain an independent security assessment, PAKE profile approval, platform failu
 
 The 13 December 2026 dedicated Aven Web preview uses the existing loopback pairing configuration with its own CA. Build against the CA from that stack and use separate disposable profiles. Never point another lab's stores at it. The macOS integration exposed an alias in the temporary Application Support path. The native store resolves the parent directory consistently for initial creation, status checks and subsequent opens. SQLite still refuses a symbolic link at the database file itself. See the parent-alias regression test in `src/store.rs`.
 
-## Folio development client
+## Application protocols
 
-The optional `folio-preview` feature exposes `Client::folio` and the native
-`tessera_folio_v1` job. Only an explicit publish may bootstrap an empty store.
-The SDK discards the initial recovery secret and records deferred recovery in
-encrypted local format 5. It can resume a pending creation. Ordinary activation
-still requires verified recovery. A deferred device cannot initiate checkout or
-pairing. Use `replacement` and `rotate` with an exported, verified kit before
-Orbit setup. The verified new generation clears the marker on the same principal.
-A lost device before that step can leave the user without recovery.
+Applications implement `client::ApplicationProtocol` with their own versioned
+path, required device rights, byte limit and validation of the exact request bytes. Use
+`Https::for_application` and `Client::exchange` with that type. The wire
+protocol signs a JSON POST under /v1/ with the active device and session.
+Use a dedicated application endpoint. Never accept a path from an untrusted
+caller. The SDK does not interpret the application payload.
 
-### Folio ownership and recovery
+Use Existing for ordinary operations. CreateIfMissing allows explicit
+device-only enrollment with deferred recovery. ResumePending can finish a
+previously staged device registration without creating one or replaying the
+original request. Neither mode can complete unrelated pending changes. The
+synthetic counter protocol in src/tests/recovery/application.rs tests the
+contract without a server or product dependency.
 
-Opening, editing and saving a private Folio stay local. They must never invoke
-the sharing job, prepare a registration or request contact details. The host
-calls `publish` only after the owner chooses to share or explicitly retries.
-Other Folio operations use an existing store. A pending first share can reuse
-its saved device and registration even if the registration reply was lost.
-If the owner stops sharing before registration finishes, `unshare` can resume
-only that deferred creation and submit the withdrawal without sending a
-document. It cannot activate an empty store. Folio requests cannot complete
-a pending regular enrollment or kit change. The QUI-209 interruption cases
-in `src/tests/recovery/folio.rs` exercise registration before and after a lost
-reply using the synthetic provider (25 December 2026, base 414db79).
-
-Hosts can use these messages without adding signup or recovery steps to sharing.
-
-| When | Message |
-| --- | --- |
-| First share on a device without recovery | “Keep this device to manage sharing. If you lose it or erase Aven’s data, you may lose control of this link.” |
-| Publication unconfirmed | “Sharing hasn’t finished. Retry on this device to check the link.” |
-| Saved credentials unavailable | “Aven can’t manage this link right now. Unlock the original device and try again. The link may still work for others.” |
-| Original device and credentials permanently lost before recovery setup | “You can’t manage the old link anymore. If you have a copy of this Folio, you can share it with a new link.” |
-
-Treat an unreadable key as potentially temporary. Preserve the existing store
-and never replace the owner on a failed read. A new installation, a viewer link
-or an imported `.folio` copy cannot reclaim an existing publication. Losing
-access does not revoke links. Only describe a loss as permanent when the owner
-has confirmed it and no recovery path remains.
-
-Later Orbit setup must reuse the existing store and rotate the kit after
-readback. This preserves the owner. A verified kit can restore that principal
-on a replacement device. Folio content, document keys and the publication
-journal live separately and are outside the kit. Never promise that recovering
-the principal restores those files or the ability to manage a specific link.
-
-Run `cargo test --locked --all-features recovery::folio` for the isolated SDK
-checks. They use synthetic credentials, a signed in-process relay and a temporary
-SQLite database on supported native targets. The portable subset runs with
-`cargo test --locked --no-default-features --features folio-preview recovery::folio`.
-These tests cover the client boundary. The host checks private changes in
-`FolioSharingTests.testExplicitShareOnlyAndLocalVault` and excludes account UI in
-`testPreviewKeepsAccountSettingsExcluded`.
-
-For the latter Aven test, build Tessera with `folio-preview` and
-`TESSERA_PROVIDER=https://identity.example`. Without a compiled provider the
-SDK reports the service as excluded and the test expects an inactive provider.
-The test uses no live service. The macOS debug sharing build deliberately
-isolates its database in `Aven/ManagedFolioPreview`. For continuity within a
-shipping channel both features must use the same provider, store and device
-credential namespace. Do not import preview credentials into a release.
-
-Verification basis (2026-12-25, QUI-206) — Tessera `111058d` with the tests
-in `src/tests/recovery/folio.rs`, and Aven `f6501d69` with the windowless
-sharing and editing tests. See `ManagedProvider.swift`, `FolioSharing.swift`
-and `FolioLive.swift` in Aven for the host storage and publication guards.
-
-### Local integration harness
-
-The local Aven Web folio-api harness builds with TESSERA_DEV_FOLIO_LAB=1 and
-a development CA for identity.localhost on loopback port 29443. This is separate
-from the enrollment lab. The integration tests cover persisted activation,
-kit rotation, signed requests and pinned HTTPS. No production provider changed.
-
-## Folio-only owner SDK
-
-QUI-279, 26 December 2026. Set `AVEN_FOLIO_DISTRIBUTION=1` for a native
-`cargo build --locked --release --target-dir target/folio`. Set both
-`TESSERA_PROVIDER` (owner and proof audience) and `AVEN_FOLIO_VIEWER_ORIGIN`
-(copied links) to distinct canonical HTTPS origins. No paths, ports, IP
-literals, localhost, lab trust, sync or pairing. Use the same pair on the
-service. Neither value is a secret or a runtime override. DNS ownership, TLS
-and service availability still require staging verification.
-
-The SDK publishes static origin accessors and a configuration-specific linker
-symbol. General account capabilities return zero. Only explicit publication
-can create a new owner. The Debug preview remains a separate build. Run
-`bash tests/folio-distribution.sh` on macOS with synthetic names to check the
-ABI and rejected configurations. No user data or online service is required.
+A native host may wrap `ffi::start_application` with a typed job entry point.
+Build with TESSERA_SERVICE_ONLY=1 to omit account entry points and reject
+pairing and sync features. TESSERA_PROVIDER fixes the HTTPS identity authority.
+An isolated development CA can select a loopback port with TESSERA_DEV_PORT.
