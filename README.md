@@ -322,6 +322,21 @@ original request. Neither mode can complete unrelated pending changes. The
 synthetic counter protocol in src/tests/recovery/application.rs tests the
 contract without a server or product dependency.
 
+For a queue bound to an existing principal, capture the origin, principal,
+device and revision with `Client::verified_identity::<P>()`. Check that
+snapshot against the queued work before sending and before accepting a reply.
+Use `Client::exchange_verified::<P>(principal, bytes)` for an operation that
+returns `Existing`. This checks the principal and required rights on a live
+session, applies the protocol's byte limit in both directions and sends once.
+A locked session stays locked. A refused or offline transfer leaves the
+session available for other operations until its normal expiry.
+
+QUI-293, 26 December 2026. This replaces the data-transfer helper from
+`f8d0413`. The opt-in [collection grant extension](src/client/collections.rs)
+still provides `sync_identity`, journal keys and grant operations. The
+[session fixture](src/tests/recovery/application/session.rs) exercises the
+generic API without any collection or enrollment feature enabled.
+
 A native host may wrap `ffi::start_application` with a typed job entry point.
 Build with TESSERA_SERVICE_ONLY=1 to omit account entry points and reject
 pairing and sync features. TESSERA_PROVIDER fixes the HTTPS identity authority.
