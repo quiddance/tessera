@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: quiddance/custos
-          ref: c3bd01f20d8f070acc997a362b6fd55b25ef0ab0
+          ref: 14482428dc3794b987658c486f6d2fc46c2d388d
           path: custos
           persist-credentials: false
       - working-directory: tessera
