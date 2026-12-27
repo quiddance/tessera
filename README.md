@@ -47,7 +47,7 @@ Use Rust 1.96. Tessera expects [Custos](https://github.com/quiddance/custos) bes
 
 ```sh
 git clone https://github.com/quiddance/custos.git
-git -C custos checkout --detach c3bd01f20d8f070acc997a362b6fd55b25ef0ab0
+git -C custos checkout --detach 14482428dc3794b987658c486f6d2fc46c2d388d
 git clone https://github.com/quiddance/tessera.git
 cd tessera
 cargo check --locked --workspace --no-default-features
