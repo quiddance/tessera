@@ -351,3 +351,33 @@ signed independently. Reuse stops at the existing session deadline or after
 60 seconds idle, checked on use. A failed exchange invalidates its generation.
 Neither API retries a mutation. See the [scoped session tests](src/tests/recovery/application/session.rs)
 for QUI-674, 1 January 2027.
+
+### First native application request
+
+After the host explicitly authorizes an operation and its validated bytes select
+`CreateIfMissing`, a native job with a missing database may request one anonymous
+challenge during protected storage setup. The provider can observe the connection
+and time even if storage fails. The request contains only `{}`. Creating a scope,
+checking status and opening an existing database do not start this early request.
+
+The job saves the pending identity before signing registration, verifies the
+returned history and saves its checkpoint before sending the application request.
+A cancelled job drops its challenge. An error retains the provider retry guidance.
+If setup took 45 seconds or longer from challenge start, the job obtains a new
+challenge before signing, leaving 15 seconds of the provider's 60-second window
+for submission. Interrupted registration follows the existing recovery path.
+
+QUI-695, 1 January 2027. Based on Tessera `0954c10`, the QD Cloud challenge
+lifetime at `2b320e5` and the explicit first-use requirement. See
+[the native session](src/client/application_session.rs), [registration](src/client.rs)
+and [the offline fixture](src/tests/recovery/application/cold.rs). Run the
+paired comparison on macOS with the native SDK and local dependencies available.
+
+```sh
+RUSTUP_TOOLCHAIN=1.96.0 cargo test --offline --locked --release --lib paired_cold_registration -- --ignored --nocapture
+```
+
+Ten pairs alternate execution order with a fresh durable SQLite database,
+in-memory test credentials and a local provider that delays the challenge by
+300 ms. Each sample ends after the first signed application response. There is
+no network, OS credential store or user interface in this measurement.
