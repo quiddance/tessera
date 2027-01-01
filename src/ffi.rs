@@ -414,22 +414,38 @@ fn rename(_: &str, _: Key, _: u64, _: &str, _: &str) -> Result<Zeroizing<Vec<u8>
 fn spawn_job<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     run: impl FnOnce() -> F + Send + 'static,
 ) -> *mut TesseraJob {
-    spawn_bounded(run, 16384)
+    spawn_bounded(run, 16384, false)
 }
 
 fn spawn_bounded<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     run: impl FnOnce() -> F + Send + 'static,
     limit: usize,
+    pooled: bool,
 ) -> *mut TesseraJob {
     let (progress, monitor) = operation::monitor();
     let (sender, result) = mpsc::channel();
     let (cancel, stop) = oneshot::channel();
     if std::thread::Builder::new()
         .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            else {
+            // Hyper's connection tasks must outlive an individual application job.
+            // Keep blocking storage and non-Send work on the original job thread.
+            static POOL: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
+                std::sync::OnceLock::new();
+            let standalone;
+            let runtime = if pooled {
+                POOL.get_or_init(|| {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .enable_all()
+                        .build()
+                })
+            } else {
+                standalone = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                &standalone
+            };
+            let Ok(rt) = runtime else {
                 monitor.failed(&Unsupported);
                 let _ = sender.send(Err(Unsupported));
                 return;
@@ -782,41 +798,89 @@ fn membership_versions_only_project_active_device_metadata() {
 /// # Safety
 /// The host supplies a terminated UTF-8 database path and length readable bytes.
 #[cfg(tessera_platform)]
-pub unsafe fn start_application<P: client::ApplicationProtocol>(
+pub unsafe fn start_application<P: client::ApplicationProtocol + 'static>(
     database: *const c_char,
     body: *const u8,
     length: usize,
 ) -> *mut TesseraJob {
-    if database.is_null()
-        || body.is_null()
-        || !(1..=P::MAX_BYTES).contains(&length)
-        || !configured()
-        || PROVIDER.is_none_or(|p| provider(p).is_err())
-    {
-        return ptr::null_mut();
-    }
-    let Ok(path) = unsafe { CStr::from_ptr(database) }.to_str() else {
+    // SAFETY: Same path and input contracts as this function.
+    let Ok(scope) = (unsafe { ApplicationJobs::<P>::new(database) }) else {
         return ptr::null_mut();
     };
-    let db = path.to_owned();
-    let bytes = unsafe { std::slice::from_raw_parts(body, length) }.to_vec();
-    spawn_bounded(
-        move || async move {
-            let p = PROVIDER.ok_or(Unsupported)?;
-            let enrollment = client::application_policy::<P>(&bytes)?;
-            let mut keys = credentials(&db, p)?;
-            let store = if enrollment == client::Enrollment::CreateIfMissing {
-                store::Store::open(db.as_ref(), p, &mut keys)?
-            } else {
-                store::Store::open_existing(db.as_ref(), p, &mut keys)?
-            };
-            let mut c = client::Client::open(p, client::Https::for_application::<P>()?, store)?;
-            Ok(Zeroizing::new(
-                c.exchange_checked::<P>(bytes, enrollment).await?,
-            ))
-        },
-        P::MAX_BYTES,
-    )
+    unsafe { scope.start(body, length) }
+}
+
+/// Host-owned application scope. Release on workspace change or lock.
+/// Each job owns a reference until cancellation or completion.
+#[cfg(tessera_platform)]
+pub struct ApplicationJobs<P> {
+    db: String,
+    session: std::sync::Arc<std::sync::OnceLock<client::ApplicationSession<P, client::Https>>>,
+}
+
+#[cfg(tessera_platform)]
+impl<P: client::ApplicationProtocol + 'static> ApplicationJobs<P> {
+    /// # Safety
+    /// Supply a terminated UTF-8 path, copied before returning.
+    pub unsafe fn new(database: *const c_char) -> Result<Self> {
+        if database.is_null() || !configured() {
+            return Err(Unsupported);
+        }
+        provider(PROVIDER.ok_or(Unsupported)?)?;
+        let path = unsafe { CStr::from_ptr(database) }
+            .to_str()
+            .map_err(|_| Invalid)?;
+        if path.is_empty() {
+            return Err(Invalid);
+        }
+        Ok(Self {
+            db: path.to_owned(),
+            session: Default::default(),
+        })
+    }
+
+    /// # Safety
+    /// Supply length readable bytes, copied before returning.
+    pub unsafe fn start(&self, body: *const u8, length: usize) -> *mut TesseraJob {
+        if body.is_null() || !(1..=P::MAX_BYTES).contains(&length) {
+            return ptr::null_mut();
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(body, length) }.to_vec();
+        let db = self.db.clone();
+        let session = self.session.clone();
+        spawn_bounded(
+            move || async move {
+                let p = PROVIDER.ok_or(Unsupported)?;
+                let enrollment = client::application_policy::<P>(&bytes)?;
+                let store = credentials(&db, p)
+                    .and_then(|mut keys| {
+                        if enrollment == client::Enrollment::CreateIfMissing {
+                            store::Store::open(db.as_ref(), p, &mut keys)
+                        } else {
+                            store::Store::open_existing(db.as_ref(), p, &mut keys)
+                        }
+                    })
+                    .inspect_err(|_| {
+                        if let Some(scope) = session.get() {
+                            scope.clear();
+                        }
+                    })?;
+                if session.get().is_none() {
+                    let io = client::Https::for_application::<P>()?;
+                    let _ = session.set(client::ApplicationSession::new(p, io)?);
+                }
+                Ok(Zeroizing::new(
+                    session
+                        .get()
+                        .ok_or(Unsupported)?
+                        .exchange_checked(store, bytes, enrollment)
+                        .await?,
+                ))
+            },
+            P::MAX_BYTES,
+            true,
+        )
+    }
 }
 
 #[cfg(test)]

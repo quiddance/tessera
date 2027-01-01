@@ -341,3 +341,13 @@ A native host may wrap `ffi::start_application` with a typed job entry point.
 Build with TESSERA_SERVICE_ONLY=1 to omit account entry points and reject
 pairing and sync features. TESSERA_PROVIDER fixes the HTTPS identity authority.
 An isolated development CA can select a loopback port with TESSERA_DEV_PORT.
+
+For repeated operations create one `client::ApplicationSession<P, T>` per
+provider and active workspace, or wrap `ffi::ApplicationJobs<P>` for native
+consumers. Drop the scope on lock, switch or shutdown and discard late replies.
+Each job reopens the protected store. Only a matching current device, identity,
+verified checkpoint and rights can resume a cached session. Each request is
+signed independently. Reuse stops at the existing session deadline or after
+60 seconds idle, checked on use. A failed exchange invalidates its generation.
+Neither API retries a mutation. See the [scoped session tests](src/tests/recovery/application/session.rs)
+for QUI-674, 1 January 2027.

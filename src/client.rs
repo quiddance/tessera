@@ -51,6 +51,7 @@ pub trait Transport {
     ) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send;
 }
 #[cfg(feature = "native")]
+#[derive(Clone)]
 pub struct Https(reqwest::Client, Option<(&'static str, usize)>);
 #[cfg(feature = "native")]
 impl Https {
@@ -261,6 +262,7 @@ pub struct Client<T> {
     session: Option<Session>,
     current: Option<Chain>,
 }
+#[derive(Clone)]
 struct Session {
     token: Zeroizing<Key>,
     started: Instant,
@@ -934,3 +936,6 @@ mod expiration_tests {
         assert!(!expired.current());
     }
 }
+
+mod application_session;
+pub use application_session::ApplicationSession;

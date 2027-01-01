@@ -40,7 +40,7 @@ minicbor = {version="2.3",features=["std"]}
 reqwest = {optional=true,version="0.12",default-features=false,features=["rustls-tls","json"]}
 
 rusqlite = {optional=true,version="0.43",features=["bundled"]}
-tokio = {optional=true,version="1",features=["rt","macros","sync","time","net"]}
+tokio = {optional=true,version="1",features=["rt-multi-thread","macros","sync","time","net"]}
 [target.'cfg(target_os="macos")'.dependencies]
 security-framework = {version="3.7",optional=true}
 
