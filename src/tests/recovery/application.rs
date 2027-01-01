@@ -293,3 +293,6 @@ fn missing_device_key_never_replaces_a_saved_owner() {
 }
 
 mod session;
+
+#[cfg(all(feature = "native", tessera_platform))]
+mod cold;

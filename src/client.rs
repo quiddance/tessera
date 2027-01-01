@@ -386,15 +386,17 @@ impl<T: Transport> Client<T> {
     /// is never inferred from the payload by the identity library.
     pub async fn exchange<P: ApplicationProtocol>(&mut self, body: Vec<u8>) -> Result<Vec<u8>> {
         let enrollment = application_policy::<P>(&body)?;
-        self.exchange_checked::<P>(body, enrollment).await
+        self.exchange_checked::<P>(body, enrollment, async { Ok(None) })
+            .await
     }
 
     pub(crate) async fn exchange_checked<P: ApplicationProtocol>(
         &mut self,
         body: Vec<u8>,
         enrollment: Enrollment,
+        challenge: impl Future<Output = Result<Option<(Instant, Key)>>>,
     ) -> Result<Vec<u8>> {
-        if self.state() == State::Empty {
+        let nonce = if self.state() == State::Empty {
             if enrollment != Enrollment::CreateIfMissing {
                 return Err(Denied);
             }
@@ -405,7 +407,14 @@ impl<T: Transport> Client<T> {
             operation::reconcile();
             self.store.save(&local)?;
             self.local = Some(local);
-        }
+            // A speculative challenge is job-local and only for this fresh draft.
+            // Never use it to resume an existing identity or recovery.
+            operation::stage(Stage::Register);
+            challenge.await?
+        } else {
+            drop(challenge);
+            None
+        };
         if let Some(l) = self.local.as_ref().filter(|l| !l.pending.is_empty()) {
             // Only resume device-only creation. Never complete unrelated pending
             // changes or replay an earlier application request.
@@ -417,7 +426,7 @@ impl<T: Transport> Client<T> {
             }
         }
         if self.state() != State::Connected {
-            self.resume().await?;
+            self.resume_with_challenge(nonce).await?;
         }
         self.send_application::<P>(body).await
     }
@@ -512,8 +521,13 @@ impl<T: Transport> Client<T> {
             io: &self.io,
         }
     }
-    async fn submit(&self, purpose: &str, l: &Local, sk: &SigningKey) -> Result<Vec<u8>> {
-        let nonce = self.endpoint().challenge().await?;
+    async fn submit(
+        &self,
+        purpose: &str,
+        l: &Local,
+        sk: &SigningKey,
+        nonce: Key,
+    ) -> Result<Vec<u8>> {
         let msg = proof(&self.p, purpose, l.id, l.device, nonce, hash(&l.pending));
         let body = Proof {
             id: encode(&l.id),
@@ -588,6 +602,9 @@ impl<T: Transport> Client<T> {
     /// Explicit refresh also reconciles lost mutation replies and stale pins.
     /// A competing signed change is never silently rebased onto the new tip.
     pub async fn resume(&mut self) -> Result<()> {
+        self.resume_with_challenge(None).await
+    }
+    async fn resume_with_challenge(&mut self, nonce: Option<(Instant, Key)>) -> Result<()> {
         self.lock();
         if matches!(self.state(), State::Closed | State::RecoveryRequired) {
             return Err(Denied);
@@ -606,7 +623,14 @@ impl<T: Transport> Client<T> {
         if op == Some("create") {
             operation::stage(Stage::Register);
             let started = Instant::now();
-            match self.submit("register", l, &sk).await {
+            // Only a refused registration can require reconciliation. Stop on
+            // challenge failure, including when replacing an old early reply.
+            let nonce = match nonce {
+                // Reserve a full HTTPS timeout within the 60s challenge lifetime.
+                Some((at, nonce)) if at.elapsed() < Duration::from_secs(45) => nonce,
+                _ => self.endpoint().challenge().await?,
+            };
+            match self.submit("register", l, &sk, nonce).await {
                 Ok(bytes) => {
                     let r: Reply = serde_json::from_slice(&bytes).map_err(|_| Invalid)?;
                     if r.records != [encode(&l.pending)] {
@@ -914,7 +938,11 @@ impl<T: Transport> Client<T> {
         let l = self.local.as_ref().ok_or(Denied)?;
         operation::stage(Stage::Takeover);
         operation::reconcile();
-        let ack = self.submit("takeover", l, &k.signing()?).await?;
+        let ack = {
+            let signer = k.signing()?;
+            let nonce = self.endpoint().challenge().await?;
+            self.submit("takeover", l, &signer, nonce).await?
+        };
         Self::check_ack(&ack, &l.pending)?;
         self.resume().await
     }

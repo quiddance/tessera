@@ -143,6 +143,16 @@ impl Progress {
     fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         f(&mut self.0.lock().unwrap_or_else(|poison| poison.into_inner()))
     }
+    // Background transport polls have their own scope. Propagate the original
+    // deadline only when this job actually consumes the failed response.
+    #[cfg(all(feature = "native", tessera_platform))]
+    pub(crate) fn propagate_failure(&self) {
+        let (cause, retry_at) = self.update(|s| (s.view.cause, s.retry_at));
+        update(|s| {
+            s.view.cause = cause;
+            s.retry_at = retry_at;
+        });
+    }
     /// Reading never drives the future or consumes its result.
     pub fn snapshot(&self) -> Snapshot {
         self.update(|s| s.snapshot(Instant::now()))

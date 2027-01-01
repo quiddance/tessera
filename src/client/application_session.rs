@@ -89,14 +89,16 @@ impl<P: ApplicationProtocol, T: Transport + Clone> ApplicationSession<P, T> {
     /// IO or replay a failed request.
     pub async fn exchange(&self, store: Store, body: Vec<u8>) -> Result<Vec<u8>> {
         let enrollment = application_policy::<P>(&body)?;
-        self.exchange_checked(store, body, enrollment).await
+        self.exchange_checked(store, body, enrollment, async { Ok(None) })
+            .await
     }
 
-    pub(crate) async fn exchange_checked(
+    async fn exchange_checked(
         &self,
         store: Store,
         body: Vec<u8>,
         enrollment: Enrollment,
+        challenge: impl Future<Output = Result<Option<(Instant, Key)>>>,
     ) -> Result<Vec<u8>> {
         let mut client = Client::open(&self.origin, self.transport.clone(), store)
             .inspect_err(|_| self.clear())?;
@@ -119,7 +121,9 @@ impl<P: ApplicationProtocol, T: Transport + Clone> ApplicationSession<P, T> {
                 completed: false,
             }
         };
-        let result = client.exchange_checked::<P>(body, enrollment).await?;
+        let result = client
+            .exchange_checked::<P>(body, enrollment, challenge)
+            .await?;
         attempt.completed = true;
         if let Some(binding) = Self::binding(&client)
             && let Some(session) = client.session.take()
@@ -133,5 +137,64 @@ impl<P: ApplicationProtocol, T: Transport + Clone> ApplicationSession<P, T> {
             });
         }
         Ok(result)
+    }
+}
+
+#[cfg(all(feature = "native", tessera_platform))]
+impl<P: ApplicationProtocol, T: Transport + Clone + Send + Sync + 'static>
+    ApplicationSession<P, T>
+{
+    pub(crate) async fn exchange_native<K: custos::KeyStore>(
+        &self,
+        db: &std::path::Path,
+        body: Vec<u8>,
+        credentials: impl FnOnce() -> Result<K>,
+    ) -> Result<Vec<u8>> {
+        let enrollment = application_policy::<P>(&body)?;
+        let mut pending = tokio::task::JoinSet::new();
+        let mut keys = credentials().inspect_err(|_| self.clear())?;
+        let store = if enrollment == Enrollment::CreateIfMissing {
+            // Absence is only a hint. Store::open and Client::open still check
+            // the authoritative state before any signed request.
+            if db.is_absolute()
+                && db
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && db.parent().is_some_and(|dir| dir.is_dir())
+            {
+                let origin = self.origin.clone();
+                let io = self.transport.clone();
+                pending.spawn(async move {
+                    let started = Instant::now();
+                    let endpoint = Endpoint {
+                        p: &origin,
+                        io: &io,
+                    };
+                    let (progress, challenge) = operation::observe(endpoint.challenge());
+                    (started, progress, challenge.await)
+                });
+            }
+            Store::open(db, &self.origin, &mut keys)
+        } else {
+            Store::open_existing(db, &self.origin, &mut keys)
+        }
+        .inspect_err(|_| self.clear())?;
+        drop(keys);
+        self.exchange_checked(store, body, enrollment, async move {
+            // JoinSet aborts the anonymous request on storage failure or cancellation.
+            // Let cancellation that arrived during blocking storage win first.
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            tokio::task::yield_now().await;
+            let (started, progress, result) = pending
+                .join_next()
+                .await
+                .ok_or(Offline)?
+                .map_err(|_| Offline)?;
+            let key = result.inspect_err(|_| progress.propagate_failure())?;
+            Ok(Some((started, key)))
+        })
+        .await
     }
 }

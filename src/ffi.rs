@@ -851,20 +851,6 @@ impl<P: client::ApplicationProtocol + 'static> ApplicationJobs<P> {
         spawn_bounded(
             move || async move {
                 let p = PROVIDER.ok_or(Unsupported)?;
-                let enrollment = client::application_policy::<P>(&bytes)?;
-                let store = credentials(&db, p)
-                    .and_then(|mut keys| {
-                        if enrollment == client::Enrollment::CreateIfMissing {
-                            store::Store::open(db.as_ref(), p, &mut keys)
-                        } else {
-                            store::Store::open_existing(db.as_ref(), p, &mut keys)
-                        }
-                    })
-                    .inspect_err(|_| {
-                        if let Some(scope) = session.get() {
-                            scope.clear();
-                        }
-                    })?;
                 if session.get().is_none() {
                     let io = client::Https::for_application::<P>()?;
                     let _ = session.set(client::ApplicationSession::new(p, io)?);
@@ -873,7 +859,7 @@ impl<P: client::ApplicationProtocol + 'static> ApplicationJobs<P> {
                     session
                         .get()
                         .ok_or(Unsupported)?
-                        .exchange_checked(store, bytes, enrollment)
+                        .exchange_native(db.as_ref(), bytes, || credentials(&db, p))
                         .await?,
                 ))
             },
